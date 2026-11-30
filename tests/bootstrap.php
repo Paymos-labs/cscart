@@ -17,12 +17,13 @@ if (!defined('AREA')) {
     define('AREA', 'A');
 }
 if (!defined('DESCR_SL')) {
-    define('DECSR_SL', 'en');
-    define('DESR_SL', 'en');
     define('DESCR_SL', 'en');
 }
 if (!defined('CART_LANGUAGE')) {
     define('CART_LANGUAGE', 'en');
+}
+if (!defined('CART_PRIMARY_CURRENCY')) {
+    define('CART_PRIMARY_CURRENCY', 'USD');
 }
 
 // CS-Cart defines this before any addon file loads.
@@ -115,13 +116,17 @@ function cscart_processor_params(array $overrides = array())
     ), $overrides);
 }
 
+/**
+ * Real CS-Cart fn_get_order_info() orders NEVER include a 'currency' key:
+ * order totals are always in CART_PRIMARY_CURRENCY and only 'secondary_currency'
+ * (the storefront display currency) is stored on the order.
+ */
 function cscart_order(array $overrides = array())
 {
     return array_merge(array(
         'order_id' => 42,
         'total' => '100.00',
         'secondary_currency' => 'USD',
-        'currency' => 'USD',
         'user_id' => 77,
         'email' => 'buyer@example.com',
         'payment_id' => 9,
@@ -158,6 +163,9 @@ function paymos_cscart_reset_test_state()
 {
     if (class_exists('PaymosCsCart\\Config') && method_exists('PaymosCsCart\\Config', 'resetForTests')) {
         PaymosCsCart\Config::resetForTests();
+    }
+    if (class_exists('PaymosCsCart\\Migrations') && method_exists('PaymosCsCart\\Migrations', 'resetForTests')) {
+        PaymosCsCart\Migrations::resetForTests();
     }
     // EventStoreTest defines the global db_* helpers for the whole run; its
     // fake table state must not leak between tests.

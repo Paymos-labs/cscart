@@ -13,10 +13,11 @@ has confirmed on-chain.
 
 ## Requirements
 
-- CS-Cart, Multi-Vendor or Ultimate on the 4.x line. `addon.xml` declares add-on scheme `3.0` and
-  auto-installs on the Multi-Vendor and Ultimate editions
-- PHP 7.4 or newer with the `curl`, `hash`, `json` and `openssl` extensions — the floor the bundled
-  Paymos PHP SDK declares
+- CS-Cart, Multi-Vendor or Ultimate 4.19.1+ (4.19.1–4.22+ on the 4.x line). `addon.xml` declares
+  add-on scheme `3.0`, `<core_version><min>4.19.1</min></core_version>`, and auto-installs on the
+  Multi-Vendor and Ultimate editions
+- PHP 7.4 or newer with the `curl`, `hash`, `json` and `openssl` extensions — declared in
+  `addon.xml` `<php_extensions>` and required by the bundled Paymos PHP SDK
 - A storefront on HTTPS; the connect flow refuses anything else
 - CS-Cart's `crypt_key` configured, because the stored credentials are keyed from it
 - A Paymos account, and the project the storefront should bill through selected in the dashboard
@@ -36,9 +37,12 @@ Three trees come out of the archive, and all three matter:
   root**, never from inside the add-on, so an upload that loses `var/` renders every admin label as
   its own raw key
 
-Installation creates `paymos_config`, `paymos_invoices` and `paymos_events`, and inserts `Paymos`
-into the payment processors table. The archive is the same file for every merchant and holds no API
-key, API secret, project id, webhook secret, OAuth token or device code.
+Installation creates `paymos_config`, `paymos_invoices`, `paymos_events` and the `paymos_refund_*`
+tables, and registers `Paymos` (`callback = 'Y'`) in the payment processors table via
+`fn_paymos_install`. Uninstalling disables Paymos payment methods via `fn_paymos_uninstall` while
+preserving processor bindings, credentials, invoice snapshots and refund history for clean
+reinstalls. The archive is the same file for every merchant and holds no API key, API secret,
+project id, webhook secret, OAuth token or device code.
 
 ## Connect
 
@@ -72,7 +76,7 @@ built-in codes:
 
 | Processor setting | Default | Applied when |
 |---|---|---|
-| Order status while awaiting payment | `O` — Open | The invoice is created and the customer is sent to the hosted checkout |
+| Order status while awaiting payment | `O` — Open | Recorded in payment info on checkout redirect (CS-Cart holds the order in Incomplete `N` until the first signed webhook completes) and applied on `invoice.awaiting_payment` / `invoice.underpaid_waiting` |
 | Order status while the payment is confirming on-chain | `O` — Open | `invoice.confirming` |
 | Order status when paid | `P` — Processed | `invoice.paid`, `invoice.paid_over` |
 | Order status when the payment is underpaid | `F` — Failed | `invoice.underpaid` |

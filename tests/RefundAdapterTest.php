@@ -13,7 +13,14 @@ use PaymosCsCart\RefundAdapter;
 use PaymosCsCart\RefundDatabase;
 use PaymosCsCart\RefundIntentStore;
 
-/** SQL test double. It does not attest MySQL or a native CS-Cart package. */
+/**
+ * SQL test double that mirrors CS-Cart Connection::process():
+ *   1. Replaces `?:` with `cscart_` across the SQL template BEFORE placeholder binding
+ *      (so any unparameterized string literal containing `?:` is corrupted, just like CS-Cart!).
+ *   2. Binds ?s, ?i, ?e, ?u placeholders in a single pass so parameterized values containing
+ *      `?:` or `?s` survive verbatim.
+ * It does not attest MySQL or a native CS-Cart package.
+ */
 final class CsCartRefundTestDb extends RefundDatabase
 {
     public $intents = array();
@@ -35,8 +42,67 @@ final class CsCartRefundTestDb extends RefundDatabase
     public function table(string $name): string { return 'cscart_' . $name; }
     public function countAffected(): int { return $this->affected; }
 
-    public function query(string $sql)
+    /**
+     * Simulates CS-Cart Connection::process($sql, $args).
+     *
+     * @param string            $sql
+     * @param array<int, mixed> $args
+     */
+    public function processSql(string $sql, array $args): string
     {
+        // Step 1 (CS-Cart Connection::process): expand ?: across the raw SQL template FIRST.
+        $processed = str_replace('?:', 'cscart_', $sql);
+
+        // Step 2: bind placeholders in a single pass without re-scanning substituted values.
+        $index = 0;
+        return (string) preg_replace_callback('/\?(s|i|e|u)/', static function (array $match) use (&$index, $args): string {
+            if (!array_key_exists($index, $args)) {
+                throw new RuntimeException('Missing SQL parameter at index ' . $index);
+            }
+            $value = $args[$index++];
+            $type = $match[1];
+            if ($type === 'i') {
+                return (string) (int) $value;
+            }
+            if ($type === 's') {
+                return "'" . addslashes((string) $value) . "'";
+            }
+            if (!is_array($value)) {
+                throw new RuntimeException('Expected array parameter for ?' . $type);
+            }
+            if ($type === 'e') {
+                $cols = array();
+                $vals = array();
+                foreach ($value as $col => $colVal) {
+                    $cols[] = '`' . $col . '`';
+                    if ($colVal === null) {
+                        $vals[] = 'NULL';
+                    } elseif (is_int($colVal)) {
+                        $vals[] = (string) $colVal;
+                    } else {
+                        $vals[] = "'" . addslashes((string) $colVal) . "'";
+                    }
+                }
+                return '(' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ')';
+            }
+            // ?u
+            $pairs = array();
+            foreach ($value as $col => $colVal) {
+                if ($colVal === null) {
+                    $pairs[] = '`' . $col . '` = NULL';
+                } elseif (is_int($colVal)) {
+                    $pairs[] = '`' . $col . '` = ' . $colVal;
+                } else {
+                    $pairs[] = '`' . $col . "` = '" . addslashes((string) $colVal) . "'";
+                }
+            }
+            return implode(', ', $pairs);
+        }, $processed);
+    }
+
+    public function query(string $sql, ...$args)
+    {
+        $sql = $this->processSql($sql, $args);
         $rows = array();
         $this->affected = 0;
         if ($sql === 'START TRANSACTION') {
@@ -70,68 +136,62 @@ final class CsCartRefundTestDb extends RefundDatabase
             $this->locked = false;
         } elseif (strpos($sql, 'SELECT ENGINE FROM information_schema.') === 0) {
             $rows[] = array('ENGINE' => $this->engine);
-        } elseif (strpos($sql, 'INSERT IGNORE INTO `?:paymos_refund_installation`') === 0) {
+        } elseif (preg_match('/^INSERT IGNORE INTO `?cscart_paymos_refund_installation`?\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$/s', $sql, $match)) {
             if (!$this->installation) {
-                preg_match("/VALUES \(1, '([^']+)'\)/", $sql, $match);
-                $this->installation = array('id' => 1, 'installation_id' => $match[1]);
+                $data = $this->parseValuesTuple($match[1], $match[2]);
+                $this->installation = array('id' => (int) $data['id'], 'installation_id' => (string) $data['installation_id']);
             }
-        } elseif (strpos($sql, 'SELECT * FROM `?:paymos_refund_installation`') === 0) {
-            $rows[] = $this->installation;
-        } elseif (strpos($sql, 'SELECT * FROM ?:paymos_invoices WHERE paymos_invoice_id =') === 0) {
+        } elseif (preg_match('/^SELECT \* FROM `?cscart_paymos_refund_installation`?/s', $sql)) {
+            if ($this->installation) {
+                $rows[] = $this->installation;
+            }
+        } elseif (preg_match('/^SELECT \* FROM `?cscart_paymos_invoices`? WHERE paymos_invoice_id =/s', $sql)) {
             $rows[] = array('cscart_order_id' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox');
-        } elseif (preg_match('/^(INSERT INTO|UPDATE) `\?:paymos_refund_(intent|projection|unbound)` SET (.*)$/s', $sql, $match)) {
+        } elseif (preg_match('/^INSERT INTO `?cscart_paymos_refund_(intent|projection|unbound)`?\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$/s', $sql, $match)) {
+            $table = $match[1] === 'intent' ? 'intents' : ($match[1] === 'projection' ? 'projections' : 'unbound');
+            $data = $this->parseValuesTuple($match[2], $match[3]);
+            $this->insertRow($table, $data);
+        } elseif (preg_match('/^(INSERT INTO|UPDATE) `?cscart_paymos_refund_(intent|projection|unbound)`? SET (.*)$/s', $sql, $match)) {
             $table = $match[2] === 'intent' ? 'intents' : ($match[2] === 'projection' ? 'projections' : 'unbound');
             $parts = explode(' WHERE ', $match[3], 2);
             $data = $this->assignments($parts[0]);
             if ($match[1] === 'INSERT INTO') {
-                $id = $table === 'unbound' ? $data['withdrawal_id'] : $data['operation_id'];
-                if (isset($this->{$table}[$id])) {
-                    throw new RuntimeException('duplicate operation');
-                }
-                foreach ($this->{$table} as $saved) {
-                    foreach (array('external_order_id', 'withdrawal_id') as $key) {
-                        if (isset($data[$key], $saved[$key]) && $saved[$key] === $data[$key]) {
-                            throw new RuntimeException('duplicate identity');
-                        }
-                    }
-                }
-                $this->{$table}[$id] = $data + array('withdrawal_id' => null, 'poll_count' => 0);
-                if ($table === 'projections') {
-                    assertTrueValue($this->transaction, 'Native marker shares the transaction.');
-                    $this->projectionWrites++;
-                }
-                $this->affected = 1;
+                $this->insertRow($table, $data);
             } else {
                 $conditions = $this->assignments($parts[1]);
                 $id = $table === 'unbound' ? $conditions['withdrawal_id'] : $conditions['operation_id'];
-                if (isset($this->{$table}[$id]) && (strpos($parts[1], '`withdrawal_id` IS NULL') === false
+                if (isset($this->{$table}[$id]) && (preg_match('/`?withdrawal_id`? IS NULL/', $parts[1]) !== 1
                     || $this->{$table}[$id]['withdrawal_id'] === null)) {
                     $this->{$table}[$id] = array_replace($this->{$table}[$id], $data);
-                    if (strpos($parts[0], '`poll_count` + 1') !== false) {
+                    if (preg_match('/`?poll_count`? \+ 1/', $parts[0]) === 1) {
                         $this->{$table}[$id]['poll_count']++;
                     }
                     $this->affected = 1;
                 }
             }
-        } elseif (preg_match('/^SELECT \* FROM `\?:paymos_refund_(intent|projection|unbound)` WHERE (.*)$/s', $sql, $match)) {
+        } elseif (preg_match('/^SELECT \* FROM `?cscart_paymos_refund_(intent|projection|unbound)`? WHERE (.*)$/s', $sql, $match)) {
             $table = $match[1] === 'intent' ? 'intents' : ($match[1] === 'projection' ? 'projections' : 'unbound');
-            $conditions = $this->assignments($match[2]);
-            if (strpos($sql, '`next_due` >') !== false) { unset($conditions['next_due'], $conditions['operation_id']); }
+            $whereClause = preg_replace('/\s+ORDER BY\b.*$/s', '', $match[2]);
+            $whereClause = preg_replace('/\s+LIMIT\b.*$/s', '', $whereClause);
+            $conditions = $this->assignments($whereClause);
+            if (preg_match('/`?next_due`? >/', $sql) === 1) {
+                unset($conditions['next_due'], $conditions['operation_id']);
+            }
             foreach ($this->{$table} as $row) {
                 $include = true;
                 foreach ($conditions as $key => $value) {
                     if (($row[$key] ?? null) !== $value) { $include = false; }
                 }
-                if (preg_match('/`next_due` <= ([0-9]+)/', $sql, $due) && $row['next_due'] > (int) $due[1]) {
+                if (preg_match('/`?next_due`? <= ([0-9]+)/', $sql, $due) && $row['next_due'] > (int) $due[1]) {
                     $include = false;
                 }
-                if (preg_match("/`next_due` > ([0-9]+).*`operation_id` > '([^']+)'/s", $sql, $after)
-                    && array($row['next_due'], $row['operation_id']) <= array((int) $after[1], $after[2])) {
+                if (preg_match("/`?next_due`? > ([0-9]+).*`?operation_id`? > '((?:\\\\.|[^'])*)'/s", $sql, $after)
+                    && array($row['next_due'], $row['operation_id']) <= array((int) $after[1], stripslashes($after[2]))) {
                     $include = false;
                 }
                 if ($include) { $rows[] = $row; }
             }
-            if (strpos($sql, 'ORDER BY `next_due`') !== false) {
+            if (preg_match('/ORDER BY `?next_due`?/', $sql) === 1) {
                 usort($rows, static function ($a, $b) {
                     return array($a['next_due'], $a['operation_id'] ?? $a['withdrawal_id'])
                         <=> array($b['next_due'], $b['operation_id'] ?? $b['withdrawal_id']);
@@ -144,9 +204,45 @@ final class CsCartRefundTestDb extends RefundDatabase
         return (object) array('rows' => $rows, 'row' => count($rows) ? $rows[0] : array());
     }
 
+    private function insertRow(string $table, array $data): void
+    {
+        $id = $table === 'unbound' ? $data['withdrawal_id'] : $data['operation_id'];
+        if (isset($this->{$table}[$id])) {
+            throw new RuntimeException('duplicate operation');
+        }
+        foreach ($this->{$table} as $saved) {
+            foreach (array('external_order_id', 'withdrawal_id') as $key) {
+                if (isset($data[$key], $saved[$key]) && $saved[$key] === $data[$key]) {
+                    throw new RuntimeException('duplicate identity');
+                }
+            }
+        }
+        $this->{$table}[$id] = $data + array('withdrawal_id' => null, 'poll_count' => 0);
+        if ($table === 'projections') {
+            assertTrueValue($this->transaction, 'Native marker shares the transaction.');
+            $this->projectionWrites++;
+        }
+        $this->affected = 1;
+    }
+
+    private function parseValuesTuple(string $colsRaw, string $valsRaw): array
+    {
+        preg_match_all('/`?([a-z_]+)`?/', $colsRaw, $colMatches);
+        $cols = $colMatches[1];
+        preg_match_all("/'(?:\\\\.|[^'])*'|[0-9]+|NULL/s", $valsRaw, $valMatches);
+        $vals = $valMatches[0];
+        $data = array();
+        foreach ($cols as $i => $col) {
+            $token = $vals[$i] ?? 'NULL';
+            $data[$col] = $token === 'NULL' ? null
+                : ($token[0] === "'" ? stripslashes(substr($token, 1, -1)) : (int) $token);
+        }
+        return $data;
+    }
+
     private function assignments(string $sql): array
     {
-        preg_match_all("/`([a-z_]+)` = ('(?:\\\\.|[^'])*'|[0-9]+|NULL)/s", $sql, $matches, PREG_SET_ORDER);
+        preg_match_all("/`?([a-z_]+)`? = ('(?:\\\\.|[^'])*'|[0-9]+|NULL)/s", $sql, $matches, PREG_SET_ORDER);
         $values = array();
         foreach ($matches as $match) {
             $values[$match[1]] = $match[2] === 'NULL' ? null

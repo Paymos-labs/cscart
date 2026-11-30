@@ -59,106 +59,135 @@ msgstr "Paymos ödeme hatası: fatura oluşturulamadı."
 
 msgctxt "Languages::paymos.manual_review"
 msgid "Paymos payment needs manual review."
-msgstr "Paymos payment needs manual review."
+msgstr "Paymos ödemesi manuel inceleme gerektiriyor."
 
 msgctxt "Languages::paymos.replacement_blocked"
 msgid "The store needs to review this order before payment can continue. Please contact the store."
 msgstr "Bu siparişi önce mağaza incelemeli, ödemeye ancak sonra devam edebilirsiniz. Lütfen mağazayla iletişime geçin."
 
+msgctxt "Languages::paymos.refund_an_order"
+msgid "Refund an order"
+msgstr "Siparişi iade et"
+
+msgctxt "Languages::paymos.refund_order_id"
+msgid "Order ID"
+msgstr "Sipariş No"
+
+msgctxt "Languages::paymos.refund_open"
+msgid "Open"
+msgstr "Aç"
+
+msgctxt "Languages::paymos.connect_paymos"
+msgid "Connect Paymos"
+msgstr "Paymos'u Bağla"
+
+msgctxt "Languages::paymos.connect_starting"
+msgid "Starting secure connection…"
+msgstr "Güvenli bağlantı başlatılıyor…"
+
+msgctxt "Languages::paymos.connect_waiting"
+msgid "Waiting for approval."
+msgstr "Onay bekleniyor."
+
+msgctxt "Languages::paymos.connect_tab_blocked"
+msgid "Your browser blocked the approval tab."
+msgstr "Tarayıcınız onay sekmesini engelledi."
+
+msgctxt "Languages::paymos.connect_open_approval"
+msgid "Open the approval page"
+msgstr "Onay sayfasını aç"
+
+msgctxt "Languages::paymos.connect_code"
+msgid "Code:"
+msgstr "Kod:"
+
+msgctxt "Languages::paymos.connect_timed_out"
+msgid "Connection timed out. Please try again."
+msgstr "Bağlantı zaman aşımına uğradı. Lütfen tekrar deneyin."
+
+msgctxt "Languages::paymos.connect_request_failed"
+msgid "Connection request failed."
+msgstr "Bağlantı isteği başarısız oldu."
+
+msgctxt "Languages::paymos.connect_unexpected_response"
+msgid "Unexpected server response."
+msgstr "Beklenmeyen sunucu yanıtı."
+
 msgctxt "Languages::paymos.refund_order"
 msgid "Order"
 msgstr "Sipariş"
-
 
 msgctxt "Languages::paymos.refund_full"
 msgid "Full refund"
 msgstr "Tam iade"
 
-
 msgctxt "Languages::paymos.refund_overpayment"
 msgid "Overpayment refund"
 msgstr "Fazla ödeme iadesi"
-
 
 msgctxt "Languages::paymos.refund_recipient"
 msgid "Recipient"
 msgstr "Alıcı"
 
-
 msgctxt "Languages::paymos.refund_full_action"
 msgid "Refund in full"
 msgstr "Tamamını iade et"
-
 
 msgctxt "Languages::paymos.refund_overpayment_action"
 msgid "Refund overpayment"
 msgstr "Fazla ödemeyi iade et"
 
-
 msgctxt "Languages::paymos.refund_type"
 msgid "Type"
 msgstr "Tür"
-
 
 msgctxt "Languages::paymos.refund_transfer_record"
 msgid "Transfer / record"
 msgstr "Transfer / kayıt"
 
-
 msgctxt "Languages::paymos.refund_amount"
 msgid "Amount"
 msgstr "Tutar"
-
 
 msgctxt "Languages::paymos.refund_order_total"
 msgid "Order total"
 msgstr "Sipariş toplamı"
 
-
 msgctxt "Languages::paymos.refund_reason"
 msgid "Reason"
 msgstr "Neden"
-
 
 msgctxt "Languages::paymos.refund_check_full"
 msgid "Check full refund"
 msgstr "Tam iadeyi kontrol et"
 
-
 msgctxt "Languages::paymos.refund_check_overpayment"
 msgid "Check overpayment refund"
 msgstr "Fazla ödeme iadesini kontrol et"
-
 
 msgctxt "Languages::paymos.refund_external"
 msgid "Refund made outside CS-Cart"
 msgstr "CS-Cart dışında yapılan iade"
 
-
 msgctxt "Languages::paymos.refunds"
 msgid "Paymos refunds"
 msgstr "Paymos iadeleri"
-
 
 msgctxt "Languages::paymos.refund_unavailable"
 msgid "Refunds through Paymos are not available for this order right now. If this happens on every order, reconnect the add-on with Connect Paymos in the payment method settings."
 msgstr "Bu sipariş için şu anda Paymos üzerinden iade yapılamıyor. Tüm siparişlerde aynı sorun varsa ödeme yöntemi ayarlarından eklentiyi Paymos’a yeniden bağlayın."
 
-
 msgctxt "Languages::paymos.refunds_open_failed"
 msgid "Paymos refunds cannot be opened for this order. Check that the order ID is right and the order uses the Paymos payment method."
 msgstr "Bu siparişin Paymos iadeleri açılamadı. Sipariş numarasını ve ödeme yönteminin Paymos olduğunu kontrol edin."
-
 
 msgctxt "Languages::paymos.refund_request_failed"
 msgid "The refund request did not complete; the reason is in the PHP error log. Check the refunds on this order before you try again."
 msgstr "İade talebi tamamlanamadı. Nedeni PHP hata günlüğünde yer alıyor. Tekrar denemeden önce bu siparişin iadelerini kontrol edin."
 
-
 msgctxt "Languages::paymos.refund_check_failed"
 msgid "The refund status could not be checked; the reason is in the PHP error log. Try again later."
 msgstr "İade durumu kontrol edilemedi. Nedeni PHP hata günlüğünde yer alıyor. Daha sonra tekrar deneyin."
-
 
 msgctxt "Languages::paymos.refund_reconnect_required"
 msgid "Refunds through Paymos are not available on the current connection. Reconnect the add-on with Connect Paymos in the payment method settings, then try again."

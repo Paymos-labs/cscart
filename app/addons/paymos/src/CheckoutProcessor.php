@@ -77,6 +77,36 @@ final class CheckoutProcessor
         // webhook, so only the server's answer to the create call decides.
         // Every replacement first closes the old invoice (closeBeforeReplacing).
         $existing = $this->store->findByCsCartOrderId($orderId);
+
+        // If the order or its applied invoice snapshot is already paid, do not
+        // cancel/recreate an invoice or let payments/paymos.php clobber confirmed
+        // payment_info with "Awaiting Paymos payment".
+        $paidStatuses = array($config->status('paid'), 'C');
+        $orderStatus = $this->field($orderInfo, 'status');
+        $orderAlreadyPaid = $orderStatus !== '' && in_array($orderStatus, $paidStatuses, true);
+        if (!$orderAlreadyPaid && ($orderInfo['is_parent_order'] ?? 'N') === 'Y' && function_exists('db_get_array')) {
+            $children = db_get_array('SELECT status FROM ?:orders WHERE parent_order_id = ?i', (int) $orderId);
+            if (is_array($children)) {
+                foreach ($children as $child) {
+                    $childStatus = is_array($child) ? $this->field($child, 'status') : '';
+                    if ($childStatus !== '' && in_array($childStatus, $paidStatuses, true)) {
+                        $orderAlreadyPaid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        $snapshotAlreadyPaid = is_array($existing)
+            && in_array(strtolower((string) ($existing['status'] ?? '')), array('paid', 'paid_over'), true);
+        if ($orderAlreadyPaid || $snapshotAlreadyPaid) {
+            return array(
+                'invoice_id' => is_array($existing) && isset($existing['paymos_invoice_id']) ? (string) $existing['paymos_invoice_id'] : '',
+                'payment_url' => is_array($existing) && isset($existing['payment_url']) ? (string) $existing['payment_url'] : '',
+                'reused' => '1',
+                'already_paid' => '1',
+            );
+        }
+
         $reused = is_array($existing)
             && $this->snapshotMatches($existing, $amount, $currency, $config)
             && !InvoiceRenewal::isRequired($existing);
@@ -139,6 +169,7 @@ final class CheckoutProcessor
             'invoice_id' => $paymosInvoiceId,
             'payment_url' => $paymentUrl,
             'reused' => $reused ? '1' : '0',
+            'already_paid' => '0',
         );
     }
 
@@ -229,12 +260,23 @@ final class CheckoutProcessor
             return null;
         }
 
-        if (!isset($item['product_options']) || !is_array($item['product_options']) || count($item['product_options']) === 0) {
+        $options = null;
+        if (isset($item['extra']['product_options_value'])
+            && is_array($item['extra']['product_options_value'])
+            && count($item['extra']['product_options_value']) > 0) {
+            $options = $item['extra']['product_options_value'];
+        } elseif (isset($item['product_options'])
+            && is_array($item['product_options'])
+            && count($item['product_options']) > 0) {
+            $options = $item['product_options'];
+        }
+
+        if ($options === null) {
             return $base;
         }
 
         $parts = array();
-        foreach ($item['product_options'] as $option) {
+        foreach ($options as $option) {
             if (!is_array($option)) {
                 continue;
             }

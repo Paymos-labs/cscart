@@ -182,17 +182,23 @@ final class Config
                     self::$generatedConfig = array('environments' => $stored);
                     return self::$generatedConfig;
                 }
+                return array(
+                    'mode' => 'sandbox',
+                    'environments' => array(),
+                );
             } catch (\Throwable $exception) {
-                self::$generatedConfig = array('mode' => 'sandbox', 'environments' => array());
-                return self::$generatedConfig;
+                // Log diagnostics without secrets and never permanently cache transient errors.
+                error_log('[Paymos CS-Cart] Failed to load stored Paymos credentials (' . get_class($exception) . '): ' . $exception->getMessage());
+                return array(
+                    'mode' => 'sandbox',
+                    'environments' => array(),
+                );
             }
         }
 
-        self::$generatedConfig = array(
+        return array(
             'mode' => 'sandbox',
             'environments' => array(),
         );
-
-        return self::$generatedConfig;
     }
 }

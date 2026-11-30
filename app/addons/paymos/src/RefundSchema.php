@@ -6,6 +6,14 @@ namespace PaymosCsCart;
 
 final class RefundSchema
 {
+    /** @var bool */
+    private static $ensured = false;
+
+    public static function resetForTests(): void
+    {
+        self::$ensured = false;
+    }
+
     public static function statements(): array
     {
         return array(
@@ -56,9 +64,13 @@ final class RefundSchema
 
     public static function ensure(): void
     {
+        if (self::$ensured) {
+            return;
+        }
         $db = new RefundDatabase();
         foreach (self::statements() as $sql) {
             $db->query($sql);
         }
+        self::$ensured = true;
     }
 }

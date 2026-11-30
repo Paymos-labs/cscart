@@ -257,7 +257,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             || ($data['is_test'] ?? null) !== ($environment === 'sandbox')
             || !isset($data['withdrawal_id']) || !is_string($data['withdrawal_id']) || $data['withdrawal_id'] === ''
             || ($intent->withdrawalId() !== null && $data['withdrawal_id'] !== $intent->withdrawalId())) {
-            throw new \RuntimeException('refund_callback_scope_mismatch');
+            throw new \DomainException('refund_callback_scope_mismatch');
         }
         $this->reconcile($intent->operationId());
         return true;
@@ -315,6 +315,36 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
         }
         return array('operations' => $results, 'next_cursor' => $page->nextCursor());
+    }
+
+    public function reconcileDueAll(\DateTimeImmutable $now, int $maxPages = 100): array
+    {
+        $maxPages = max(1, $maxPages);
+        $cursor = null;
+        $operations = array();
+        $pages = 0;
+        do {
+            $page = $this->reconcileDue($now, $cursor);
+            if (isset($page['operations']) && is_array($page['operations'])) {
+                foreach ($page['operations'] as $id => $outcome) {
+                    $operations[$id] = $outcome;
+                }
+            }
+            $next = isset($page['next_cursor']) && is_string($page['next_cursor']) && $page['next_cursor'] !== ''
+                ? $page['next_cursor']
+                : null;
+            if ($next !== null && $next === $cursor) {
+                break;
+            }
+            $cursor = $next;
+            $pages++;
+        } while ($cursor !== null && $pages < $maxPages);
+
+        return array(
+            'operations' => $operations,
+            'next_cursor' => $cursor,
+            'pages' => $pages,
+        );
     }
 
     public function panel(int $orderId): array
@@ -407,8 +437,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $snapshot = $native['snapshot'];
         $connection = $native['connection'][$intent->environment()] ?? array();
         $processor = $native['processor'];
-        if (!preg_match('/^4\.(19|20)\.[0-9]+(?:[.-].*)?$/D', $native['version'])) {
+        $version = is_string($native['version'] ?? null) ? trim($native['version']) : '';
+        if (!preg_match('/^([0-9]+\.[0-9]+\.[0-9]+)(?:[.-].*)?$/D', $version, $verMatch)
+            || version_compare($verMatch[1], '4.19.1', '<')
+            || version_compare($verMatch[1], '5.0.0', '>=')) {
             return 'refund_native_version_unsupported';
+        }
+        if ((int) ($order['parent_order_id'] ?? 0) > 0) {
+            return 'refund_multivendor_child_order_unsupported';
         }
         if (!is_array($snapshot) || ($snapshot['paymos_invoice_id'] ?? '') !== $intent->invoiceId()
             || ($snapshot['project_id'] ?? '') !== $intent->projectId() || ($snapshot['environment'] ?? '') !== $intent->environment()
@@ -420,7 +456,22 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return 'refund_payment_mapping_mismatch';
         }
         $paid = $native['params']['paid_status'] ?? 'P';
-        if (!in_array($snapshot['status'], array('paid', 'paid_over'), true) || !in_array($order['status'] ?? '', array($paid, 'C'), true)
+        $statusOk = false;
+        if (($order['is_parent_order'] ?? 'N') === 'Y') {
+            $children = isset($native['child_orders']) && is_array($native['child_orders']) ? $native['child_orders'] : array();
+            $statusOk = ($order['status'] ?? '') === 'T' && count($children) > 0;
+            if ($statusOk) {
+                foreach ($children as $child) {
+                    if (!is_array($child) || !in_array($child['status'] ?? '', array($paid, 'C'), true)) {
+                        $statusOk = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            $statusOk = in_array($order['status'] ?? '', array($paid, 'C'), true);
+        }
+        if (!in_array($snapshot['status'], array('paid', 'paid_over'), true) || !$statusOk
             || $native['manual_refund'] || !is_string($order['total'])
             || !AmountGuard::amountsEqual($order['total'], $snapshot['amount']) || $native['currency'] !== $snapshot['currency']) {
             return 'refund_native_payment_changed';
@@ -493,13 +544,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         foreach (array('withdrawal_id', 'invoice_id', 'mode', 'external_order_id') as $field) {
             if (!isset($signal[$field]) || !is_string($signal[$field]) || $signal[$field] === '') {
-                throw new \RuntimeException('refund_callback_scope_mismatch');
+                throw new \DomainException('refund_callback_scope_mismatch');
             }
         }
         $mapping = $this->store->invoiceMapping($signal['invoice_id']);
         if ($mapping === null || (isset($signal['project_id']) && $mapping['project_id'] !== $signal['project_id']) || $mapping['environment'] !== $environment
             || ($signal['is_test'] ?? null) !== ($environment === 'sandbox')) {
-            throw new \RuntimeException('refund_callback_scope_mismatch');
+            throw new \DomainException('refund_callback_scope_mismatch');
         }
         // Project comes from the persisted mapping and the fresh invoice GET, not event money.
         $signal['project_id'] = $mapping['project_id'];
@@ -520,7 +571,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 || $refund->projectId() !== $signal['project_id'] || $refund->environment() !== $environment
                 || $refund->mode() !== $signal['mode'] || $refund->externalOrderId() !== $signal['external_order_id']
                 || $this->store->findByWithdrawalId($refund->withdrawalId()) !== null) {
-                throw new \RuntimeException('refund_callback_scope_mismatch');
+                throw new \DomainException('refund_callback_scope_mismatch');
             }
             $this->store->observeUnbound($orderId, $refund);
         });

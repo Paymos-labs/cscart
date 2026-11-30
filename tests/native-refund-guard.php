@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 require __DIR__ . '/bootstrap.php';
 
+$case = $argv[1];
+
 // This models the documented pre-hook contract, not a licensed core package.
 function fn_register_hooks(...$hooks)
 {
@@ -20,19 +22,35 @@ function fn_get_processor_data($paymentId)
     return $GLOBALS['native_guard_processors'][$paymentId];
 }
 
-function db_get_field($sql, $orderId)
+function db_get_field($sql, ...$args)
 {
-    assertSameValue('SELECT id FROM ?:paymos_invoices WHERE cscart_order_id = ?i LIMIT 1', $sql, 'Only read the existing invoice binding.');
-    return $GLOBALS['native_guard_bindings'][$orderId] ?? null;
+    if ($sql === 'SELECT id FROM ?:paymos_invoices WHERE cscart_order_id = ?i LIMIT 1') {
+        return $GLOBALS['native_guard_bindings'][$args[0]] ?? null;
+    }
+    if ($sql === 'SELECT id FROM ?:paymos_invoices WHERE cscart_order_id = ?i OR cscart_order_id = ?i LIMIT 1') {
+        foreach ($args as $id) {
+            if (isset($GLOBALS['native_guard_bindings'][$id])) {
+                return $GLOBALS['native_guard_bindings'][$id];
+            }
+        }
+        return null;
+    }
+    throw new RuntimeException('Unexpected SQL in native-refund-guard: ' . $sql);
 }
 
-function fn_set_notification($type, $title, $message)
-{
-    $GLOBALS['native_guard_notices'][] = array($type, $title, $message);
+if ($case !== 'no_notification_fn') {
+    function fn_set_notification($type, $title, $message)
+    {
+        $GLOBALS['native_guard_notices'][] = array($type, $title, $message);
+    }
 }
 
 function __($key)
 {
+    if ($key === 'paymos.refund_request_failed') {
+        $GLOBALS['native_guard_translated_keys'][] = $key;
+        return 'Translated refund request failed notice.';
+    }
     return $key;
 }
 
@@ -79,10 +97,10 @@ $GLOBALS['native_guard_processors'] = array(
 $GLOBALS['native_guard_orders'] = array(42 => cscart_order(array('status' => 'P', 'credit_memo_id' => null)));
 $GLOBALS['native_guard_bindings'] = array();
 $GLOBALS['native_guard_notices'] = array();
+$GLOBALS['native_guard_translated_keys'] = array();
 $GLOBALS['native_guard_writes'] = array();
 $GLOBALS['native_guard_recalculations'] = 0;
 
-$case = $argv[1];
 if ($case === 'api') {
     $_SERVER['REQUEST_METHOD'] = 'PUT';
     $_SERVER['REQUEST_URI'] = '/api/orders/42';
@@ -96,6 +114,18 @@ if ($case === 'binding') {
     $GLOBALS['native_guard_bindings'][42] = 7;
 }
 
+if ($case === 'mv_child') {
+    // Multi-Vendor child order #101 whose Paymos invoice lives on parent_order_id #100.
+    $GLOBALS['native_guard_orders'][101] = cscart_order(array(
+        'order_id' => 101,
+        'parent_order_id' => 100,
+        'payment_id' => 10,
+        'status' => 'P',
+        'credit_memo_id' => null,
+    ));
+    $GLOBALS['native_guard_bindings'][100] = 99;
+}
+
 if (in_array($case, array('admin', 'api', 'binding'), true)) {
     // Request flags and route names are not authority to bypass a native guard.
     $_REQUEST = array('dispatch' => 'paymos.refund', 'paymos_refund' => true);
@@ -107,6 +137,14 @@ if (in_array($case, array('admin', 'api', 'binding'), true)) {
     assertSameValue(0, $GLOBALS['native_guard_recalculations'], 'Refusal precedes recalculation.');
     assertSameValue(array(), $GLOBALS['native_guard_writes'], 'Refusal precedes all writes.');
     assertSameValue(2, count($GLOBALS['native_guard_notices']), 'Both refusals are visible.');
+    assertSameValue('Translated refund request failed notice.', $GLOBALS['native_guard_notices'][0][2], 'func.php uses translated paymos.refund_request_failed.');
+} elseif ($case === 'mv_child') {
+    assertFalseValue(cscart_guard_status_transition(101, 'R'), 'Multi-Vendor child order bound via parent_order_id must block native credit memo.');
+    assertSameValue(0, $GLOBALS['native_guard_recalculations'], 'Child refusal precedes recalculation.');
+    assertSameValue(1, count($GLOBALS['native_guard_notices']), 'Child refusal emits notification.');
+} elseif ($case === 'no_notification_fn') {
+    assertFalseValue(cscart_guard_status_transition(42, 'R'), 'Refusal succeeds cleanly even when fn_set_notification is undefined.');
+    assertSameValue(0, $GLOBALS['native_guard_recalculations'], 'No recalculation on refusal without fn_set_notification.');
 } elseif ($case === 'other') {
     foreach (array(10, 11, 12) as $paymentId) {
         $GLOBALS['native_guard_orders'][42]['payment_id'] = $paymentId;

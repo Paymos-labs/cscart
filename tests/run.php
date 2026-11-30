@@ -4,35 +4,54 @@ declare(strict_types=1);
 
 require __DIR__ . '/bootstrap.php';
 
-// Compile every plugin source file, not just the ones the tests touch: the
-// platform loads all of them, so a defect in an untested file must fail HERE.
+// Syntax-lint EVERY PHP file in the plugin (including payments/paymos.php,
+// cron/refunds.php, schemas/permissions/*.php, controllers, and tests).
 $_srcRoot = PAYMOS_CSCART_PLUGIN_DIR;
 $_iter = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(
     $_srcRoot,
     FilesystemIterator::SKIP_DOTS
 ));
-$_files = array();
+$_allPhpFiles = array();
+$_compileFiles = array();
 foreach ($_iter as $_f) {
     if (!$_f->isFile() || $_f->getExtension() !== 'php') {
         continue;
     }
     $_rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($_f->getPathname(), strlen($_srcRoot)));
-    if (preg_match('!(^|/)(tests?|vendor|node_modules|\.github)(/|$)!', $_rel)
-        || $_rel === 'app/addons/paymos/payments/paymos.php'
-        || strpos($_rel, '/cron/') !== false || strpos($_rel, '/schemas/') !== false) {
+    if (preg_match('!(^|/)(vendor|node_modules|\.github)(/|$)!', $_rel)) {
         continue;
     }
-    $_files[] = $_f->getPathname();
+    $_allPhpFiles[] = $_f->getPathname();
+    if (preg_match('!(^|/)tests?(/|$)!', $_rel)
+        || $_rel === 'app/addons/paymos/payments/paymos.php'
+        || strpos($_rel, '/cron/') !== false
+        || strpos($_rel, '/schemas/') !== false) {
+        continue;
+    }
+    $_compileFiles[] = $_f->getPathname();
 }
-sort($_files);
+sort($_allPhpFiles);
+sort($_compileFiles);
 
+foreach ($_allPhpFiles as $_lintFile) {
+    $_lintOut = array();
+    $_lintExit = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($_lintFile) . ' 2>&1', $_lintOut, $_lintExit);
+    if ($_lintExit !== 0) {
+        fwrite(STDERR, "LINT FAIL {$_lintFile}:\n" . implode("\n", $_lintOut) . "\n");
+        exit(1);
+    }
+}
+
+// Compile every loadable plugin source file, not just the ones tests touch: the
+// platform loads all of them, so a defect in an untested file must fail HERE.
 // Constants the harness itself pre-defined may be re-defined by the plugin's
 // entry file (the platform loads that file FIRST in production). Tolerate
 // exactly those collisions; anything else — including a real duplicate between
 // two plugin files — still fails the run.
 $_predefined = get_defined_constants(true);
 $_predefined = isset($_predefined['user']) ? $_predefined['user'] : array();
-foreach ($_files as $_file) {
+foreach ($_compileFiles as $_file) {
     set_error_handler(static function ($severity, $message, $file, $line) use ($_predefined) {
         if (preg_match('/Constant (\\w+) already defined/', $message, $_m)
             && array_key_exists($_m[1], $_predefined)) {
@@ -46,7 +65,7 @@ foreach ($_files as $_file) {
         restore_error_handler();
     }
 }
-unset($_srcRoot, $_iter, $_files, $_file, $_rel, $_f, $_predefined);
+unset($_srcRoot, $_iter, $_allPhpFiles, $_compileFiles, $_lintFile, $_lintOut, $_lintExit, $_file, $_rel, $_f, $_predefined);
 
 $testFiles = array(
     __DIR__ . '/ConfigTest.php',
@@ -59,6 +78,7 @@ $testFiles = array(
     __DIR__ . '/RefundAdapterTest.php',
     __DIR__ . '/refund-native.php',
     __DIR__ . '/NativeRefundGuardTest.php',
+    __DIR__ . '/AuditRegressionsTest.php',
 );
 
 foreach ($testFiles as $file) {

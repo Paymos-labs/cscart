@@ -329,7 +329,23 @@ final class FakeCsCartAdapter implements PaymosCsCart\CsCartAdapterInterface
     public $orders = array();
 
     /** @var array<int, array<string, mixed>> */
+    public $processorParamsByOrder = array();
+
+    /** @var array<int, array<int, array<string, mixed>>> */
+    public $childOrdersByParent = array();
+
+    /**
+     * Simulates CS-Cart's single-use ?:order_data.type = 'S' session row per order.
+     *
+     * @var array<int, bool>
+     */
+    public $orderSessions = array();
+
+    /** @var array<int, array<string, mixed>> */
     public $finished = array();
+
+    /** @var array<int, array<string, mixed>> */
+    public $noted = array();
 
     /** @var array<int, array<string, mixed>> */
     public $logs = array();
@@ -337,6 +353,7 @@ final class FakeCsCartAdapter implements PaymosCsCart\CsCartAdapterInterface
     public function __construct()
     {
         $this->orders[42] = cscart_order();
+        $this->orderSessions[42] = true;
     }
 
     public function getOrder($orderId)
@@ -344,21 +361,57 @@ final class FakeCsCartAdapter implements PaymosCsCart\CsCartAdapterInterface
         return isset($this->orders[(int) $orderId]) ? $this->orders[(int) $orderId] : array();
     }
 
+    public function getProcessorParams($orderId)
+    {
+        $id = (int) $orderId;
+        return isset($this->processorParamsByOrder[$id]) ? $this->processorParamsByOrder[$id] : array();
+    }
+
+    public function getChildOrders($parentOrderId)
+    {
+        $id = (int) $parentOrderId;
+        return isset($this->childOrdersByParent[$id]) ? $this->childOrdersByParent[$id] : array();
+    }
+
     public function finishPayment($orderId, array $ppResponse)
     {
+        $id = (int) $orderId;
         if ($this->failBeforePayment) {
             $this->failBeforePayment = false;
             throw new RuntimeException('Failure before CMS payment');
         }
+        $usedFinishPayment = !empty($this->orderSessions[$id]);
+        if ($usedFinishPayment) {
+            unset($this->orderSessions[$id]);
+        }
         $this->finished[] = array(
-            'order_id' => (int) $orderId,
+            'order_id' => $id,
             'response' => $ppResponse,
+            'via' => $usedFinishPayment ? 'fn_finish_payment' : 'fn_change_order_status',
         );
-        $this->orders[(int) $orderId]['status'] = $ppResponse['order_status'];
+        if (($this->orders[$id]['is_parent_order'] ?? 'N') === 'Y' && isset($this->childOrdersByParent[$id])) {
+            foreach ($this->childOrdersByParent[$id] as &$child) {
+                $child['status'] = $ppResponse['order_status'];
+            }
+            unset($child);
+        } else {
+            $this->orders[$id]['status'] = $ppResponse['order_status'];
+        }
         if ($this->failAfterPayment) {
             $this->failAfterPayment = false;
             throw new RuntimeException('Failure after CMS payment');
         }
+    }
+
+    public function notePayment($orderId, array $ppResponse)
+    {
+        $id = (int) $orderId;
+        $notePayload = $ppResponse;
+        unset($notePayload['order_status']);
+        $this->noted[] = array(
+            'order_id' => $id,
+            'response' => $notePayload,
+        );
     }
 
     public function log($message, array $context = array())
@@ -370,24 +423,26 @@ final class FakeCsCartAdapter implements PaymosCsCart\CsCartAdapterInterface
     }
 }
 
-function cscart_reverse_verification_client()
+function cscart_reverse_verification_client($status = 'paid', array $overrides = array())
 {
+    $payload = array_replace_recursive(array(
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'status' => $status,
+        'is_test' => true,
+        'order' => array(
+            'external_id' => 'cscart_42_0',
+            // Server trims trailing zeros ("100.00" -> "100"); the snapshot
+            // is "100.00". Reverse-verify must treat them equal.
+            'amount' => '100',
+            'currency' => 'USD',
+        ),
+    ), $overrides);
+
     return new Paymos\Client(
         new Paymos\ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test', 30),
         new Paymos\Http\MockTransport(array(
-            new Paymos\Http\HttpResponse(200, json_encode(array(
-                'invoice_id' => 'inv_123',
-                'project_id' => 'prj_123',
-                'status' => 'paid',
-                'is_test' => true,
-                'order' => array(
-                    'external_id' => 'cscart_42_0',
-                    // Server trims trailing zeros ("100.00" -> "100"); the snapshot
-                    // is "100.00". Reverse-verify must treat them equal.
-                    'amount' => '100',
-                    'currency' => 'USD',
-                ),
-            )), array()),
+            new Paymos\Http\HttpResponse(200, json_encode($payload), array()),
         )),
         static function () {
             return 1709000000;

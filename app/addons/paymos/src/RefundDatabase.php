@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace PaymosCsCart;
 
-/** All reads and writes use CS-Cart's native master connection. */
+/** All reads and writes use CS-Cart's native master connection with parameterized placeholders. */
 class RefundDatabase
 {
-    public function query(string $sql)
+    /**
+     * @param string $sql
+     * @param mixed  ...$args
+     * @return object
+     */
+    public function query(string $sql, ...$args)
     {
         if (!function_exists('db_query')) {
             throw new \RuntimeException('refund_database_unavailable');
@@ -16,13 +21,13 @@ class RefundDatabase
             if (!function_exists('db_get_array')) {
                 throw new \RuntimeException('refund_database_unavailable');
             }
-            $rows = db_get_array($sql);
+            $rows = db_get_array($sql, ...$args);
             if (!is_array($rows)) {
                 throw new \RuntimeException('refund_database_read_failed');
             }
             return (object) array('rows' => $rows, 'row' => count($rows) ? $rows[0] : array());
         }
-        if (db_query($sql) === false) {
+        if (db_query($sql, ...$args) === false) {
             throw new \RuntimeException('refund_database_write_failed');
         }
         return (object) array('rows' => array(), 'row' => array());

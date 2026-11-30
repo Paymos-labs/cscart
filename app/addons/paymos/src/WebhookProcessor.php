@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosCsCart;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -30,6 +31,7 @@ final class WebhookProcessor
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var RefundAdapter|null */
     private $refundAdapter;
 
     public function __construct(
@@ -44,6 +46,48 @@ final class WebhookProcessor
         $this->eventStore = $eventStore;
         $this->clientFactory = $clientFactory;
         $this->refundAdapter = $refundAdapter;
+    }
+
+    /**
+     * Resolve the X-Webhook-Signature header across standard CGI/FPM, Apache
+     * rewrite redirects, and case-insensitive request header APIs.
+     *
+     * @param array<string, mixed>      $server
+     * @param array<string, mixed>|null $headers
+     */
+    public static function resolveSignatureHeader(array $server, ?array $headers = null): string
+    {
+        foreach (array('HTTP_X_WEBHOOK_SIGNATURE', 'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE') as $key) {
+            if (isset($server[$key]) && is_scalar($server[$key])) {
+                $value = trim((string) $server[$key]);
+                if ($value !== '') {
+                    return $value;
+                }
+            }
+        }
+
+        if ($headers === null) {
+            if (function_exists('getallheaders')) {
+                $fetched = getallheaders();
+                $headers = is_array($fetched) ? $fetched : array();
+            } elseif (function_exists('apache_request_headers')) {
+                $fetched = apache_request_headers();
+                $headers = is_array($fetched) ? $fetched : array();
+            } else {
+                $headers = array();
+            }
+        }
+
+        foreach ($headers as $name => $value) {
+            if (is_string($name) && strcasecmp($name, 'X-Webhook-Signature') === 0 && is_scalar($value)) {
+                $trimmed = trim((string) $value);
+                if ($trimmed !== '') {
+                    return $trimmed;
+                }
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -97,7 +141,9 @@ final class WebhookProcessor
             $this->debugLog($processorParams, 'Paymos duplicate webhook ignored.', array('duplicate' => true));
             return new CallbackResult(200, 'OK', true);
         } catch (EventInProgressException $e) {
-            if ($reserved) { $this->releaseEvent(); }
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             // The event or its order is busy. Release only our event reservation;
             // another delivery's reservation remains owner-fenced.
             $this->debugLog($processorParams, 'Paymos webhook is still being processed by another delivery.', array('in_progress' => true));
@@ -107,21 +153,50 @@ final class WebhookProcessor
         } catch (TimestampSkewException $e) {
             return new CallbackResult(401, 'Bad timestamp');
         } catch (\DomainException $e) {
-            $this->releaseEvent();
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             return new CallbackResult(400, 'Invalid invoice evidence');
+        } catch (ApiException $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->cscart->log('Paymos CS-Cart reverse API error.', array('status' => $e->statusCode(), 'error' => $e->getMessage()));
+            if ($e->statusCode() === 429 || $e->statusCode() >= 500) {
+                return new CallbackResult(503, 'Service unavailable');
+            }
+            return new CallbackResult(500, 'Processing failed');
         } catch (\InvalidArgumentException $e) {
-            $this->releaseEvent();
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             $this->cscart->log('Paymos CS-Cart configuration error.', array('error' => $e->getMessage()));
             return new CallbackResult(500, 'Configuration error');
         } catch (\RuntimeException $e) {
-            $this->releaseEvent();
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            if ($e->getMessage() === 'refund_payment_busy') {
+                $this->debugLog($processorParams, 'Paymos refund webhook payment is busy.', array('in_progress' => true));
+                return new CallbackResult(409, 'In progress');
+            }
             $this->cscart->log('Paymos CS-Cart webhook processing failed.', array('error' => $e->getMessage()));
+            if (in_array($e->getMessage(), array(
+                'refund_database_unavailable',
+                'refund_payment_lock_lost',
+                'Paymos order lock could not be acquired.',
+                'CS-Cart database is unavailable.',
+            ), true)) {
+                return new CallbackResult(503, 'Service unavailable');
+            }
             return new CallbackResult(500, 'Processing failed');
         } catch (\Throwable $e) {
             // A PHP Error (e.g. a TypeError in a third-party order hook) during
             // mutation must still release the in-flight dedup lock, otherwise the
             // event is durably marked seen and the order is never retried.
-            $this->releaseEvent();
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             $this->cscart->log('Paymos CS-Cart webhook processing failed.', array('error' => $e->getMessage()));
             return new CallbackResult(500, 'Processing failed');
         }
@@ -162,6 +237,15 @@ final class WebhookProcessor
 
     private function applyLockedEventToCsCart(WebhookEvent $event, $environment, array $row, array $processorParams, $reverseVerify)
     {
+        // Resolve order processor params AFTER HMAC verification and snapshot lookup
+        // so admin status mappings apply without trusting unauthenticated request inputs.
+        if (count($processorParams) === 0) {
+            $resolved = $this->cscart->getProcessorParams((int) $row['cscart_order_id']);
+            if (is_array($resolved) && count($resolved) > 0) {
+                $processorParams = $resolved;
+            }
+        }
+
         $config = Config::fromProcessorParams($processorParams);
         $this->assertRowMatchesEvent($row, $event, $environment);
 
@@ -175,6 +259,8 @@ final class WebhookProcessor
 
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment, $processorParams)))->verify($event, array(
+                'environment' => (string) $environment,
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
@@ -211,17 +297,9 @@ final class WebhookProcessor
             return false;
         }
 
-        // Nothing leaves a final status on the server (Invoice.IsTerminal), so an
-        // event that arrives after one is an out-of-order redelivery. The paid
-        // guard above only protects paid orders; a Failed or Canceled one was
-        // moved again by a stale underpaid_waiting or confirming. The recorded
-        // invoice status is what decides, and it stays final.
-
         // invoice-late-payment: money crossed the invoice's total AFTER it closed. The order keeps
-        // its decision — finishPayment re-asserts the order's CURRENT status with the late fact as
-        // the reason text (a note, not a transition), plus a per-invoice marker in the row store,
-        // before the stale-after-final guard above (a late event arrives after a terminal status by
-        // definition). No payment, stock or status change.
+        // its decision — notePayment records only payment info (never calling fn_finish_payment or
+        // fn_change_order_status), plus a per-invoice marker in the row store. No status or stock change.
         if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
             if (!empty($row['paid_late_noted'])) {
                 if ($config->debugLogging()) {
@@ -231,21 +309,21 @@ final class WebhookProcessor
             }
 
             $response = array(
-                'order_status' => $this->scalar($order, 'status', $config->status('paid')),
                 'reason_text' => 'Paymos: the customer finished paying for this order after the invoice closed. Check stock, then fulfil the order manually or refund the payment. Invoice: ' . $event->invoiceId(),
                 'transaction_id' => $this->transactionId($event),
             );
-            $this->cscart->finishPayment((int) $row['cscart_order_id'], $response);
+            $this->cscart->notePayment((int) $row['cscart_order_id'], $response);
             $row['paid_late_noted'] = $event->id() !== '' ? $event->id() : '1';
             $this->invoiceStore->save($row);
             return false;
         }
 
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
-            // Order total is in the primary currency; compare against the order's
-            // primary currency, consistent with how the invoice was created.
-            $currentAmount = $this->formatAmount($this->scalar($order, 'total', $row['amount']));
-            $currentCurrency = strtoupper($this->scalar($order, 'currency', $row['currency']));
+            // Order total is in the primary currency; never fall back to the
+            // snapshot row (that would compare the snapshot against itself).
+            $currentAmount = $this->formatAmount($this->scalar($order, 'total', ''));
+            $primaryCurrency = defined('CART_PRIMARY_CURRENCY') ? trim((string) CART_PRIMARY_CURRENCY) : '';
+            $currentCurrency = strtoupper($this->scalar($order, 'currency', $primaryCurrency));
             if (!AmountGuard::isSafeToComplete(
                 $row['amount'],
                 $row['currency'],
@@ -322,31 +400,37 @@ final class WebhookProcessor
      */
     private function assertRowMatchesEvent(array $row, WebhookEvent $event, $environment)
     {
-        if ((string) $row['environment'] !== (string) $environment) {
+        $rowEnv = isset($row['environment']) && is_scalar($row['environment']) ? trim((string) $row['environment']) : '';
+        $rowProjectId = isset($row['project_id']) && is_scalar($row['project_id']) ? trim((string) $row['project_id']) : '';
+        $rowExternalId = isset($row['external_order_id']) && is_scalar($row['external_order_id']) ? trim((string) $row['external_order_id']) : '';
+        $rowInvoiceId = isset($row['paymos_invoice_id']) && is_scalar($row['paymos_invoice_id']) ? trim((string) $row['paymos_invoice_id']) : '';
+
+        if ($rowEnv === '' || $rowEnv !== (string) $environment) {
             throw new \DomainException('Paymos event environment does not match CS-Cart invoice snapshot.');
         }
-        if ((string) $row['project_id'] !== '' && $event->projectId() !== '' && (string) $row['project_id'] !== $event->projectId()) {
+        if ($rowProjectId === '' || $event->projectId() === '' || $rowProjectId !== $event->projectId()) {
             throw new \DomainException('Paymos event project does not match CS-Cart invoice snapshot.');
         }
-        if ((string) $row['external_order_id'] !== '' && $event->externalOrderId() !== '' && (string) $row['external_order_id'] !== $event->externalOrderId()) {
+        if ($rowExternalId === '' || $event->externalOrderId() === '' || $rowExternalId !== $event->externalOrderId()) {
             throw new \DomainException('Paymos event external order does not match CS-Cart invoice snapshot.');
         }
-        if ((string) $row['paymos_invoice_id'] !== '' && $event->invoiceId() !== '' && (string) $row['paymos_invoice_id'] !== $event->invoiceId()) {
+        if ($rowInvoiceId === '' || $event->invoiceId() === '' || $rowInvoiceId !== $event->invoiceId()) {
             throw new \DomainException('Paymos event invoice id does not match CS-Cart invoice snapshot.');
         }
     }
 
     private function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
+        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
+            throw new \DomainException('Webhook payload is missing strict boolean is_test.');
         }
 
-        if ($environment === 'sandbox' && $isTest !== true) {
+        if ($environment === 'sandbox' && $data['is_test'] !== true) {
             throw new \DomainException('Sandbox webhook payload is not marked as test.');
         }
-        if ($environment === 'live' && $isTest !== false) {
+        if ($environment === 'live' && $data['is_test'] !== false) {
             throw new \DomainException('Live webhook payload is marked as test.');
         }
     }
@@ -358,6 +442,7 @@ final class WebhookProcessor
             StatusMapper::ACTION_PAYMENT_COMPLETE,
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
+            StatusMapper::ACTION_NOTE_PAID_LATE,
         ), true);
     }
 
@@ -378,16 +463,31 @@ final class WebhookProcessor
      */
     private function wouldRollBackPaidOrder(Config $config, array $order, $action)
     {
-        $currentStatus = $this->scalar($order, 'status', '');
-        if ($currentStatus === '') {
-            return false;
-        }
-
         // Protect any at-or-past-paid order: the configured paid status plus the
         // CS-Cart built-in Complete ('C') status that merchants commonly advance
-        // paid orders to. A late downgrade must not undo either.
+        // paid orders to. For Multi-Vendor parent orders (status='T'), check child
+        // order statuses since children hold the real paid/complete status.
         $protectedStatuses = array($config->status('paid'), 'C');
-        if (!in_array($currentStatus, $protectedStatuses, true)) {
+        $isProtected = false;
+
+        if (($order['is_parent_order'] ?? 'N') === 'Y') {
+            $parentId = isset($order['order_id']) && is_scalar($order['order_id']) ? (int) $order['order_id'] : 0;
+            $children = $parentId > 0 ? $this->cscart->getChildOrders($parentId) : array();
+            foreach ($children as $child) {
+                $childStatus = is_array($child) ? $this->scalar($child, 'status', '') : '';
+                if ($childStatus !== '' && in_array($childStatus, $protectedStatuses, true)) {
+                    $isProtected = true;
+                    break;
+                }
+            }
+        } else {
+            $currentStatus = $this->scalar($order, 'status', '');
+            if ($currentStatus !== '' && in_array($currentStatus, $protectedStatuses, true)) {
+                $isProtected = true;
+            }
+        }
+
+        if (!$isProtected) {
             return false;
         }
 

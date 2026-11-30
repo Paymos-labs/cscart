@@ -8,12 +8,46 @@ final class Migrations
 {
     public const INVOICES_TABLE = 'paymos_invoices';
     public const EVENTS_TABLE = 'paymos_events';
+    public const SCHEMA_VERSION_KEY = 'schema_version';
+    public const SCHEMA_VERSION = '2';
+
+    /** @var bool */
+    private static $ensured = false;
+
+    public static function resetForTests(): void
+    {
+        self::$ensured = false;
+        if (class_exists(__NAMESPACE__ . '\\RefundSchema') && method_exists(RefundSchema::class, 'resetForTests')) {
+            RefundSchema::resetForTests();
+        }
+    }
 
     public static function ensure()
     {
-        if (!function_exists('db_query')) {
+        if (self::$ensured || !function_exists('db_query')) {
             return;
         }
+
+        if (function_exists('db_get_field')) {
+            try {
+                $storedVersion = db_get_field(
+                    'SELECT value FROM ?:paymos_config WHERE name = ?s',
+                    self::SCHEMA_VERSION_KEY
+                );
+                if (is_string($storedVersion) && $storedVersion === self::SCHEMA_VERSION) {
+                    self::$ensured = true;
+                    return;
+                }
+            } catch (\Throwable $e) {
+                // Legacy manual copy without ?:paymos_config yet: create tables below.
+            }
+        }
+
+        db_query("CREATE TABLE IF NOT EXISTS ?:paymos_config (
+            name varchar(64) NOT NULL,
+            value mediumtext NOT NULL,
+            PRIMARY KEY (name)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
         // utf8mb4 for new installs; an existing utf8 (utf8mb3) table is converted
         // right after its CREATE so joins against ?:orders stop crossing charset
@@ -54,8 +88,16 @@ final class Migrations
             KEY expires_at (expires_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
         self::ensureCharset(self::EVENTS_TABLE);
-        self::ensureEventOwnerToken();
+        $ownerTokenReady = self::ensureEventOwnerToken();
         RefundSchema::ensure();
+
+        if ($ownerTokenReady) {
+            db_query('REPLACE INTO ?:paymos_config ?e', array(
+                'name' => self::SCHEMA_VERSION_KEY,
+                'value' => self::SCHEMA_VERSION,
+            ));
+            self::$ensured = true;
+        }
     }
 
     /**
@@ -64,23 +106,25 @@ final class Migrations
      * token, so they simply expire via their reservation TTL (<=300s) — no
      * data migration is needed, and the takeover window closes itself.
      *
-     * @return void
+     * @return bool
      */
-    private static function ensureEventOwnerToken()
+    private static function ensureEventOwnerToken(): bool
     {
         if (!function_exists('db_get_field') || !function_exists('db_query')) {
-            return;
+            return true;
         }
 
         if (db_get_field("SHOW COLUMNS FROM ?:paymos_events LIKE 'owner_token'")) {
-            return;
+            return true;
         }
 
         try {
             db_query("ALTER TABLE ?:paymos_events ADD COLUMN owner_token char(32) NOT NULL DEFAULT ''");
+            return true;
         } catch (\Throwable $e) {
             // A store whose ALTER failed keeps working until the next request
             // retries it; expired rows still age out by TTL.
+            return false;
         }
     }
 

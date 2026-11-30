@@ -6,8 +6,16 @@ namespace PaymosCsCart;
 
 final class Autoloader
 {
+    /** @var bool */
+    private static $registered = false;
+
     public static function register()
     {
+        if (self::$registered) {
+            return;
+        }
+        self::$registered = true;
+
         spl_autoload_register(static function ($class) {
             $prefix = 'PaymosCsCart\\';
             if (strncmp($class, $prefix, strlen($prefix)) === 0) {

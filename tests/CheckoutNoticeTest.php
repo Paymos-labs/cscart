@@ -98,17 +98,19 @@ function test_cscart_manual_review_reason_is_translatable()
     $expected = array(
         'en' => 'Paymos payment needs manual review.',
         'ru' => 'Оплату Paymos нужно проверить вручную.',
-        // English until translated.
-        'de' => 'Paymos payment needs manual review.',
-        'es' => 'Paymos payment needs manual review.',
-        'tr' => 'Paymos payment needs manual review.',
-        'zh' => 'Paymos payment needs manual review.',
+        'de' => 'Die Paymos-Zahlung muss manuell geprüft werden.',
+        'es' => 'El pago de Paymos requiere revisión manual.',
+        'tr' => 'Paymos ödemesi manuel inceleme gerektiriyor.',
+        'zh' => 'Paymos 付款需要人工审核。',
     );
 
     foreach ($expected as $language => $prefix) {
         $GLOBALS['paymos_cscart_test_language'] = $language;
         $values = paymos_cscart_po_values($language);
         assertSameValue($prefix, isset($values['paymos.manual_review']) ? $values['paymos.manual_review'] : null, $language . ': the catalogue carries the manual-review line.');
+        if ($language !== 'en') {
+            assertFalseValue($prefix === $expected['en'], $language . ': manual_review must be translated, not left in English.');
+        }
         assertSameValue($prefix . ' ' . $summary, CheckoutNotice::manualReviewReason($blocked), $language . ': the order\'s reason is the line plus the replacement summary.');
     }
 

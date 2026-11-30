@@ -14,45 +14,49 @@ if (defined('PAYMENT_NOTIFICATION')) {
     // sets $mode from the dispatch — to `notify`. Reading $mode first therefore
     // rejected EVERY delivery with "Invalid callback mode" (400), so Paymos retried
     // forever and no order ever completed.
-    $callbackMode = isset($_REQUEST['mode']) && (string) $_REQUEST['mode'] !== ''
-        ? (string) $_REQUEST['mode']
-        : (isset($mode) ? (string) $mode : '');
-    $rawBody = file_get_contents('php://input');
-    $signature = isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) ? (string) $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] : '';
+    $callbackMode = isset($_REQUEST['mode']) && is_scalar($_REQUEST['mode']) && trim((string) $_REQUEST['mode']) !== ''
+        ? trim((string) $_REQUEST['mode'])
+        : (isset($mode) && is_scalar($mode) ? trim((string) $mode) : '');
 
-    $processorParams = array();
-    if (isset($processor_data['processor_params']) && is_array($processor_data['processor_params'])) {
-        $processorParams = $processor_data['processor_params'];
-    } else {
-        // A Paymos webhook POSTs the invoice JSON with no order_id query param, so
-        // CS-Cart may not pre-populate $processor_data. Resolve the order from the
-        // body's external_order_id via the invoice snapshot, then load its
-        // processor params so admin status overrides apply on the webhook path.
-        $cscartOrderId = 0;
-        if (isset($_REQUEST['order_id'])) {
-            $cscartOrderId = (int) $_REQUEST['order_id'];
+    if (in_array($callbackMode, array('return', 'cancel'), true)) {
+        $authData = isset($auth) && is_array($auth) ? $auth : array();
+        if (class_exists('Tygh\\Tygh') && isset(\Tygh\Tygh::$app['session'])
+            && (\Tygh\Tygh::$app['session'] instanceof \ArrayAccess || is_array(\Tygh\Tygh::$app['session']))) {
+            $sessionRef = &\Tygh\Tygh::$app['session'];
+        } elseif (isset($_SESSION) && is_array($_SESSION)) {
+            $sessionRef = &$_SESSION;
         } else {
-            $decoded = json_decode($rawBody, true);
-            $externalOrderId = is_array($decoded) && isset($decoded['data']['order']['external_id'])
-                ? (string) $decoded['data']['order']['external_id']
-                : '';
-            if ($externalOrderId !== '') {
-                $snapshot = (new \PaymosCsCart\InvoiceStore())->findByExternalOrderId($externalOrderId);
-                if (is_array($snapshot) && isset($snapshot['cscart_order_id'])) {
-                    $cscartOrderId = (int) $snapshot['cscart_order_id'];
-                }
-            }
+            $emptySession = array();
+            $sessionRef = &$emptySession;
         }
+        \PaymosCsCart\ReturnFlow::handle($callbackMode, $_REQUEST, $sessionRef, $authData);
+        exit;
+    }
 
-        if ($cscartOrderId > 0 && function_exists('fn_get_order_info') && function_exists('fn_get_processor_data')) {
-            $orderInfo = fn_get_order_info($cscartOrderId);
-            if (is_array($orderInfo) && isset($orderInfo['payment_id'])) {
-                $loadedProcessor = fn_get_processor_data((int) $orderInfo['payment_id']);
-                if (isset($loadedProcessor['processor_params']) && is_array($loadedProcessor['processor_params'])) {
-                    $processorParams = $loadedProcessor['processor_params'];
-                }
-            }
-        }
+    $requestMethod = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
+        ? strtoupper($_SERVER['REQUEST_METHOD'])
+        : 'GET';
+    if ($callbackMode === 'webhook' && $requestMethod !== 'POST') {
+        http_response_code(405);
+        header('Allow: POST');
+        echo 'Method Not Allowed';
+        exit;
+    }
+
+    $raw = file_get_contents('php://input');
+    $rawBody = is_string($raw) ? $raw : '';
+    $signature = \PaymosCsCart\WebhookProcessor::resolveSignatureHeader($_SERVER);
+
+    // Never trust $_REQUEST['order_id'] or unverified JSON on the webhook path.
+    // Use $processor_data only if CS-Cart already loaded a verified Paymos
+    // processor; otherwise WebhookProcessor resolves it AFTER HMAC verification.
+    $processorParams = array();
+    if (isset($processor_data) && is_array($processor_data)
+        && ($processor_data['processor_script'] ?? '') === 'paymos.php'
+        && ($processor_data['addon'] ?? '') === 'paymos'
+        && isset($processor_data['processor_params'])
+        && is_array($processor_data['processor_params'])) {
+        $processorParams = $processor_data['processor_params'];
     }
 
     $result = (new \PaymosCsCart\WebhookProcessor(
@@ -71,17 +75,38 @@ try {
         ? $processor_data['processor_params']
         : array();
 
+    $orderArray = isset($order_info) && is_array($order_info) ? $order_info : array();
     $result = (new \PaymosCsCart\CheckoutProcessor(new \PaymosCsCart\InvoiceStore()))
-        ->start($order_id, is_array($order_info) ? $order_info : array(), $processorParams);
+        ->start($order_id, $orderArray, $processorParams);
 
-    $config = \PaymosCsCart\Config::fromProcessorParams($processorParams);
-    $pp_response = array(
-        'order_status' => $config->status('pending'),
-        'reason_text' => 'Awaiting Paymos payment. Invoice: ' . $result['invoice_id'],
-        'transaction_id' => $result['invoice_id'],
-    );
+    if (($result['already_paid'] ?? '0') === '1') {
+        if (function_exists('fn_order_placement_routines')) {
+            fn_order_placement_routines('route', (int) $order_id);
+        } elseif (function_exists('fn_redirect')) {
+            fn_redirect('checkout.complete?order_id=' . (int) $order_id);
+        }
+        exit;
+    }
 
-    if (function_exists('fn_update_order_payment_info')) {
+    if (class_exists('Tygh\\Tygh') && isset(\Tygh\Tygh::$app['session'])
+        && (\Tygh\Tygh::$app['session'] instanceof \ArrayAccess || is_array(\Tygh\Tygh::$app['session']))) {
+        $sessionRef = &\Tygh\Tygh::$app['session'];
+        \PaymosCsCart\ReturnFlow::rememberOrder($sessionRef, (int) $order_id);
+    } elseif (isset($_SESSION) && is_array($_SESSION)) {
+        \PaymosCsCart\ReturnFlow::rememberOrder($_SESSION, (int) $order_id);
+    }
+
+    $hasExistingTx = isset($orderArray['payment_info']['transaction_id'])
+        && is_scalar($orderArray['payment_info']['transaction_id'])
+        && trim((string) $orderArray['payment_info']['transaction_id']) !== '';
+
+    if ((($result['reused'] ?? '0') !== '1' || !$hasExistingTx) && function_exists('fn_update_order_payment_info')) {
+        $config = \PaymosCsCart\Config::fromProcessorParams($processorParams);
+        $pp_response = array(
+            'order_status' => $config->status('pending'),
+            'reason_text' => 'Awaiting Paymos payment. Invoice: ' . $result['invoice_id'],
+            'transaction_id' => $result['invoice_id'],
+        );
         fn_update_order_payment_info((int) $order_id, $pp_response);
     }
 

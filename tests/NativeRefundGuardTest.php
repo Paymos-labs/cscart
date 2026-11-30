@@ -39,3 +39,13 @@ function test_cscart_native_guard_keeps_paymos_refund_callback_and_due_reconcili
 {
     cscart_run_native_refund_guard_case('paymos');
 }
+
+function test_cscart_native_credit_memo_blocks_multivendor_child_order_bound_via_parent()
+{
+    cscart_run_native_refund_guard_case('mv_child');
+}
+
+function test_cscart_native_guard_works_without_fn_set_notification_defined()
+{
+    cscart_run_native_refund_guard_case('no_notification_fn');
+}
