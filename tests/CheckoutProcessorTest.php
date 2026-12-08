@@ -689,3 +689,66 @@ function test_cscart_checkout_formats_float_unit_amounts_locale_independently()
         }
     }
 }
+
+function test_cscart_checkout_persists_pending_intent_before_post_and_recovers_after_timeout_bug1198()
+{
+    cscart_checkout_config_for_renewal();
+    $store = new InMemoryInvoiceStore();
+    $attempts = 0;
+    $cancelled = array();
+    $payloads = array();
+    $processor = new CheckoutProcessor($store, static function () use (&$attempts, &$cancelled, &$payloads, $store) {
+        return new class($attempts, $cancelled, $payloads, $store) {
+            private $attempts;
+            private $cancelled;
+            private $payloads;
+            private $store;
+            public function __construct(&$attempts, &$cancelled, &$payloads, $store)
+            {
+                $this->attempts = &$attempts;
+                $this->cancelled = &$cancelled;
+                $this->payloads = &$payloads;
+                $this->store = $store;
+            }
+            public function invoices() { return $this; }
+            public function create(array $payload)
+            {
+                $this->attempts++;
+                $this->payloads[] = $payload;
+                if ($this->attempts === 1) {
+                    $pending = $this->store->findByExternalOrderId($payload['external_order_id']);
+                    assertTrueValue(is_array($pending) && $pending['status'] === 'creating', 'Pending intent must be saved before HTTP POST.');
+                    throw new \RuntimeException('simulated timeout');
+                }
+                if ($this->attempts === 2) {
+                    return array('invoice_id' => 'inv_cs_recovered', 'payment_url' => 'https://paymos.test/pay/inv_cs_recovered', 'status' => 'awaiting_client');
+                }
+                return array('invoice_id' => 'inv_cs_renewed', 'payment_url' => 'https://paymos.test/pay/inv_cs_renewed', 'status' => 'awaiting_client');
+            }
+            public function cancel($invoiceId, $reason)
+            {
+                $this->cancelled[] = $invoiceId;
+                return array('invoice_id' => $invoiceId, 'status' => 'cancelled');
+            }
+            public function get($invoiceId)
+            {
+                return array('invoice_id' => $invoiceId, 'status' => 'awaiting_client');
+            }
+        };
+    });
+
+    $threw = false;
+    try {
+        $processor->start(42, cscart_order(array('total' => '100.00')), cscart_processor_params());
+    } catch (\RuntimeException $e) {
+        $threw = true;
+    }
+    assertTrueValue($threw, 'First create attempt fails with lost HTTP response.');
+
+    $result = $processor->start(42, cscart_order(array('total' => '150.00')), cscart_processor_params());
+    assertSameValue('inv_cs_renewed', $result['invoice_id'], 'Recovered CS-Cart invoice is closed before creating renewed invoice.');
+    assertSameValue('cscart_42_0', $payloads[1]['external_order_id'], 'Replay uses exact original external_order_id.');
+    assertSameValue('100', $payloads[1]['amount'], 'Replay uses exact original amount.');
+    assertSameValue(array('inv_cs_recovered'), $cancelled, 'Recovered invoice is cancelled prior to replacement.');
+    assertSameValue('cscart_42_1', $payloads[2]['external_order_id'], 'Renewed invoice uses bumped key.');
+}

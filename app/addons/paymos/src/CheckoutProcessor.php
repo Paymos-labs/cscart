@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace PaymosCsCart;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
+use Paymos\Exception\ValidationException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
 use Paymos\Plugin\InvoiceRenewal;
@@ -107,14 +109,19 @@ final class CheckoutProcessor
             );
         }
 
+        if (is_array($existing) && self::isPendingIntent($existing)) {
+            $existing = $this->recoverPendingIntent($orderId, $orderInfo, $existing, $config);
+        }
+
         $reused = is_array($existing)
+            && (string) ($existing['status'] ?? '') !== 'create_failed'
             && $this->snapshotMatches($existing, $amount, $currency, $config)
             && !InvoiceRenewal::isRequired($existing);
 
         if ($reused) {
             $renewCount = isset($existing['renew_count']) ? (int) $existing['renew_count'] : 0;
         } else {
-            if (is_array($existing)) {
+            if (is_array($existing) && (string) ($existing['status'] ?? '') !== 'create_failed') {
                 $this->closeBeforeReplacing($existing, $config);
             }
             $renewCount = is_array($existing) && isset($existing['renew_count']) ? ((int) $existing['renew_count'] + 1) : 0;
@@ -122,7 +129,36 @@ final class CheckoutProcessor
 
         $externalOrderId = 'cscart_' . (int) $orderId . '_' . $renewCount;
         $payload = $this->createPayload($orderInfo, $config, $amount, $currency, $externalOrderId);
-        $response = $this->client($config)->invoices()->create($payload);
+        $pendingRow = null;
+        if (!$reused) {
+            $pendingRow = array(
+                'cscart_order_id' => (int) $orderId,
+                'paymos_invoice_id' => 'pending:' . $externalOrderId,
+                'external_order_id' => $externalOrderId,
+                'environment' => $config->environment(),
+                'project_id' => $config->projectId(),
+                'amount' => $amount,
+                'currency' => $currency,
+                'payment_url' => '',
+                'status' => 'creating',
+                'renew_count' => $renewCount,
+            );
+            // Persist the pending create intent BEFORE HTTP POST so a lost response
+            // or process crash replays this exact tuple instead of minting a new key.
+            $this->store->assertLocked($orderId);
+            $this->store->save($pendingRow);
+        }
+
+        try {
+            $response = $this->client($config)->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if ($pendingRow !== null && self::isDefinitiveCreateRejection($e)) {
+                $pendingRow['status'] = 'create_failed';
+                $this->store->assertLocked($orderId);
+                $this->store->save($pendingRow);
+            }
+            throw $e;
+        }
 
         if ($reused && InvoiceRenewal::isRequired($response)) {
             // The server's own answer for the old id: closed as it says, or
@@ -137,7 +173,30 @@ final class CheckoutProcessor
             $renewCount++;
             $externalOrderId = 'cscart_' . (int) $orderId . '_' . $renewCount;
             $payload = $this->createPayload($orderInfo, $config, $amount, $currency, $externalOrderId);
-            $response = $this->client($config)->invoices()->create($payload);
+            $pendingRow = array(
+                'cscart_order_id' => (int) $orderId,
+                'paymos_invoice_id' => 'pending:' . $externalOrderId,
+                'external_order_id' => $externalOrderId,
+                'environment' => $config->environment(),
+                'project_id' => $config->projectId(),
+                'amount' => $amount,
+                'currency' => $currency,
+                'payment_url' => '',
+                'status' => 'creating',
+                'renew_count' => $renewCount,
+            );
+            $this->store->assertLocked($orderId);
+            $this->store->save($pendingRow);
+            try {
+                $response = $this->client($config)->invoices()->create($payload);
+            } catch (\Throwable $e) {
+                if (self::isDefinitiveCreateRejection($e)) {
+                    $pendingRow['status'] = 'create_failed';
+                    $this->store->assertLocked($orderId);
+                    $this->store->save($pendingRow);
+                }
+                throw $e;
+            }
         }
 
         $paymosInvoiceId = $this->responseField($response, array('invoice_id'));
@@ -171,6 +230,71 @@ final class CheckoutProcessor
             'reused' => $reused ? '1' : '0',
             'already_paid' => '0',
         );
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private static function isPendingIntent(array $row): bool
+    {
+        return (string) ($row['status'] ?? '') === 'creating'
+            || strpos((string) ($row['paymos_invoice_id'] ?? ''), 'pending:') === 0;
+    }
+
+    private static function isDefinitiveCreateRejection(\Throwable $e): bool
+    {
+        return $e instanceof ValidationException
+            || ($e instanceof ApiException && $e->statusCode() === 422);
+    }
+
+    /**
+     * @param array<string, mixed> $orderInfo
+     * @param array<string, mixed> $intent
+     * @return array<string, mixed>
+     */
+    private function recoverPendingIntent($orderId, array $orderInfo, array $intent, Config $currentConfig): array
+    {
+        $payload = array(
+            'project_id' => (string) $intent['project_id'],
+            'amount' => (string) $intent['amount'],
+            'currency' => (string) $intent['currency'],
+            'external_order_id' => (string) $intent['external_order_id'],
+        );
+        $clientId = $this->clientId($orderInfo);
+        if ($clientId !== '') {
+            $payload['client_id'] = $clientId;
+        }
+        $products = $this->extractProducts($orderInfo);
+        if ($products !== null) {
+            $payload['products'] = $products;
+        }
+
+        try {
+            $response = $this->client($currentConfig, (string) $intent['environment'])->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $intent['status'] = 'create_failed';
+                $this->store->assertLocked($orderId);
+                $this->store->save($intent);
+                return $intent;
+            }
+            throw $e;
+        }
+
+        $paymosInvoiceId = $this->responseField($response, array('invoice_id'));
+        $paymentUrl = $this->responseField($response, array('payment_url'));
+        if ($paymosInvoiceId === '' || $paymentUrl === '') {
+            throw new \RuntimeException('Paymos invoice create response is missing invoice id or payment URL.');
+        }
+        $status = $this->responseField($response, array('status'));
+        $saved = $intent;
+        $saved['paymos_invoice_id'] = $paymosInvoiceId;
+        $saved['payment_url'] = $paymentUrl;
+        $saved['status'] = StatusMapper::isFinalStatus($status) ? 'awaiting_client' : ($status ?: 'awaiting_client');
+        $this->store->assertLocked($orderId);
+        $this->store->save($saved);
+
+        return $saved;
     }
 
     /**
