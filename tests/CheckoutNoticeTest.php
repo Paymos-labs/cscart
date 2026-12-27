@@ -134,26 +134,89 @@ function test_cscart_checkout_notice_falls_back_to_english_when_the_store_has_no
     }), 'a bare name counts as missing too.');
 }
 
-function test_cscart_payment_script_shows_the_checkout_notice()
+/**
+ * Runs the real payments/paymos.php for order 42, whose stored invoice inv_123 was cut for another
+ * amount, in a Russian store. Only cURL is replaced: every Paymos call gets the given answer.
+ *
+ * @return array{notices: array, payment_info: array, redirects: array, log: string}
+ */
+function paymos_cscart_failed_checkout($storedInvoice, $httpStatus, array $answer)
 {
-    $script = (string) file_get_contents(PAYMOS_CSCART_ADDON_DIR . 'payments/paymos.php');
+    $bootstrap = var_export(__DIR__ . '/bootstrap.php', true);
+    $translator = var_export(__FILE__, true);
+    $orders = var_export(__DIR__ . '/CheckoutProcessorTest.php', true);
+    $script = var_export(PAYMOS_CSCART_ADDON_DIR . 'payments/paymos.php', true);
+    $row = var_export($storedInvoice, true);
+    $http = var_export("HTTP/1.1 {$httpStatus} X\r\nContent-Type: application/json\r\n\r\n", true);
+    $json = var_export(json_encode($answer), true);
 
-    assertSameValue(2, substr_count($script, "fn_set_notification('E', __('error'), \\PaymosCsCart\\CheckoutNotice::text(\$e));"), 'both checkout failure branches show CheckoutNotice.');
-    assertFalseValue(strpos($script, "'Paymos payment error: '") !== false, 'no hard-coded English prefix is left.');
-    assertFalseValue(strpos($script, 'Paymos payment needs manual review.') !== false, 'the manual-review reason is not hard-coded English.');
-    assertContainsValue("'reason_text' => \\PaymosCsCart\\CheckoutNotice::manualReviewReason(\$e),", $script, 'the order\'s reason comes from the catalogue.');
+    $output = cscart_run_php_snippet(<<<PHP
+namespace Paymos\\Http {
+    function curl_exec(\$curl) { return {$http} . {$json}; }
+    function curl_getinfo(\$curl, \$option) { return \$option === CURLINFO_HTTP_CODE ? {$httpStatus} : strlen({$http}); }
+}
+namespace {
+    require {$bootstrap};
+    require_once {$orders};
+    require_once {$translator};
+    \$GLOBALS['paymos_cscart_test_language'] = 'ru';
+    \$GLOBALS['result'] = array('notices' => array(), 'payment_info' => array(), 'redirects' => array());
+    paymos_cscart_write_generated_config("array('environments' => array('sandbox' => array('api_key' => 'pk_test_1', 'api_secret' => 'sk_test_1', 'project_id' => 'prj_123', 'webhook_secret' => 'whsec_s')))");
+
+    function db_get_field(\$sql, ...\$args) {
+        if (strpos(\$sql, 'SELECT value FROM ?:paymos_config') === 0) { return \\PaymosCsCart\\Migrations::SCHEMA_VERSION; }
+        if (strpos(\$sql, 'SELECT DATABASE()') === 0) { return 'testdb'; }
+        if (strpos(\$sql, '_LOCK') !== false) { return '1'; }
+        return '';
+    }
+    function db_get_row(\$sql, ...\$args) { return {$row}; }
+    function db_query(\$sql, ...\$args) { return true; }
+    function fn_get_order_info(\$id) { return cscart_order(array('order_id' => 42)); }
+    function fn_update_order_payment_info(\$id, \$info) { \$GLOBALS['result']['payment_info'][] = \$info; }
+    function fn_redirect(\$url, \$external = false) { \$GLOBALS['result']['redirects'][] = \$url; }
+    function fn_set_notification(\$type, \$title, \$text) { \$GLOBALS['result']['notices'][] = array(\$type, \$text); }
+
+    \$order_id = 42;
+    \$order_info = fn_get_order_info(42);
+    \$processor_data = array('processor_params' => cscart_processor_params());
+    register_shutdown_function(static function () { echo PHP_EOL . 'RESULT:' . json_encode(\$GLOBALS['result']); });
+    require {$script};
+}
+PHP);
+
+    $parts = explode('RESULT:', $output, 2);
+    $result = json_decode(isset($parts[1]) ? $parts[1] : '', true);
+    assertTrueValue(is_array($result), 'the payment script did not finish: ' . $output);
+
+    return $result + array('log' => $parts[0]);
 }
 
-function test_cscart_payment_script_logs_the_raw_failure_for_the_merchant()
+function test_cscart_checkout_refused_by_paymos_tells_the_buyer_and_logs_the_cause()
 {
-    $script = (string) file_get_contents(PAYMOS_CSCART_ADDON_DIR . 'payments/paymos.php');
+    $result = paymos_cscart_failed_checkout(array(), 400, array('code' => 'validation_failed', 'message' => 'Project prj_123 is not active.'));
 
-    $catchAt = strrpos($script, 'catch (\\Throwable $e)');
-    assertTrueValue($catchAt !== false, 'the script has a catch-all checkout branch.');
-    $branch = substr($script, $catchAt);
-    assertContainsValue("(new \\PaymosCsCart\\CsCartAdapter())->log('Paymos CS-Cart checkout failed.', array('order_id' => (int) \$order_id, 'error' => \$e->getMessage()));", $branch, 'the cause the buyer no longer sees is logged for the merchant.');
+    $russian = paymos_cscart_po_values('ru');
+    assertSameValue(array(array('E', $russian['paymos.checkout_failed'])), $result['notices'], 'the buyer reads the generic line in the store language, without the cause.');
+    assertSameValue(array('checkout.checkout'), $result['redirects'], 'the buyer returns to the checkout.');
+    assertSameValue(array(), $result['payment_info'], 'an order without an invoice keeps its payment information.');
+    assertContainsValue('Project prj_123 is not active.', $result['log'], 'the merchant finds the cause in the log.');
+    assertContainsValue('"order_id":42', $result['log'], 'the log names the order.');
+}
 
-    $blockedAt = strpos($script, 'catch (\\Paymos\\Plugin\\InvoiceReplacementBlockedException $e)');
-    $blocked = substr($script, $blockedAt, $catchAt - $blockedAt);
-    assertContainsValue("(new \\PaymosCsCart\\CsCartAdapter())->log('Paymos CS-Cart invoice was not replaced.', array('order_id' => (int) \$order_id, 'manual_review' => \$e->result()->summary()));", $blocked, 'a blocked replacement is logged with its summary.');
+function test_cscart_checkout_with_a_still_payable_old_invoice_goes_to_manual_review()
+{
+    $result = paymos_cscart_failed_checkout(array(
+        'cscart_order_id' => 42, 'paymos_invoice_id' => 'inv_123', 'external_order_id' => 'cscart_42_0', 'environment' => 'sandbox',
+        'project_id' => 'prj_123', 'amount' => '55.00', 'currency' => 'USD', 'payment_url' => 'https://paymos.test/pay/inv_123',
+        'status' => 'awaiting_client', 'renew_count' => 0,
+    ), 200, array('invoice_id' => 'inv_123', 'status' => 'awaiting_payment'));
+
+    $russian = paymos_cscart_po_values('ru');
+    assertSameValue(array(array('E', $russian['paymos.replacement_blocked'])), $result['notices'], 'the buyer is asked to contact the store, not to pay again.');
+    assertSameValue(array('checkout.checkout'), $result['redirects'], 'the buyer is not sent to the old invoice.');
+    assertSameValue(1, count($result['payment_info']), 'the order gets one note.');
+    assertSameValue(array('reason_text'), array_keys($result['payment_info'][0]), 'neither the status nor the invoice of the order changes.');
+    assertContainsValue($russian['paymos.manual_review'], $result['payment_info'][0]['reason_text'], 'the merchant reads why in the store language.');
+    assertContainsValue('inv_123', $result['payment_info'][0]['reason_text'], 'the note names the old invoice.');
+    assertContainsValue('inv_123', $result['log'], 'the log names the old invoice.');
 }

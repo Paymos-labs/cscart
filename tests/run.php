@@ -76,7 +76,6 @@ $testFiles = array(
     __DIR__ . '/CrashRecoveryTest.php',
     __DIR__ . '/EventStoreTest.php',
     __DIR__ . '/RefundAdapterTest.php',
-    __DIR__ . '/refund-native.php',
     __DIR__ . '/NativeRefundGuardTest.php',
     __DIR__ . '/AuditRegressionsTest.php',
 );
@@ -91,22 +90,15 @@ $tests = array_filter(get_defined_functions()['user'], static function ($name) {
 sort($tests);
 
 $count = 0;
-$skipped = 0;
 foreach ($tests as $test) {
     paymos_cscart_reset_test_state();
-    try {
-        $test();
-    } catch (CsCartNativeSkipped $reason) {
-        $skipped++;
-        echo "SKIP {$test}: {$reason->getMessage()}\n";
-        continue;
-    }
+    $test();
     $count++;
     echo "PASS {$test}\n";
 }
 
 paymos_cscart_reset_test_state();
-echo "OK {$count} tests; {$skipped} skipped\n";
+echo "OK {$count} tests\n";
 
 // The Connect controller exits; its fixture runs each case in its own process.
 passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/ConnectCredentialsTest.php'), $connectStatus);

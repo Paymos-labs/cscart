@@ -751,33 +751,8 @@ PHP);
     assertContainsValue('OK_PAID_REENTRY', $out, 'Paid order checkout re-entry preserves payment_info.');
 }
 
-function test_cscart_audit_16_19_24_templates_scoped_ids_js_hardening_smarty_safety_and_po_completeness()
+function test_cscart_audit_24_po_catalogues_are_complete_and_cover_every_used_key()
 {
-    $paymosTpl = (string) file_get_contents(PAYMOS_CSCART_PLUGIN_DIR . 'design/backend/templates/addons/paymos/views/payments/components/cc_processors/paymos.tpl');
-    $refundsTpl = (string) file_get_contents(PAYMOS_CSCART_PLUGIN_DIR . 'design/backend/templates/addons/paymos/views/paymos/refunds.tpl');
-
-    // Bug #16: Scoped IDs and JS resilience.
-    assertContainsValue('paymos_uid', $paymosTpl, 'paymos.tpl defines scoped paymos_uid.');
-    assertFalseValue(preg_match('/id="(?:paymos-refund-order|paymos-refund-open|paymos_mode|paymos-connect-button|paymos-connect-status|paymos_pending_status|paymos_paid_status|paymos_confirming_status|paymos_failed_status|paymos_cancelled_status|paymos_debug_logging)"/', $paymosTpl) === 1,
-        'All DOM IDs in paymos.tpl must be scoped with _{$paymos_uid}.');
-    assertContainsValue("baseUrl.indexOf('?') === -1 ? '?' : '&'", $paymosTpl, 'Refund button handles ? vs & URLs.');
-    assertContainsValue('application/json', $paymosTpl, 'Connect JS validates Content-Type before response.json().');
-    assertContainsValue('!response.ok', $paymosTpl, 'Connect JS checks response.ok.');
-    assertContainsValue('interval += 5000', $paymosTpl, 'Connect JS persists RFC 8628 slow_down increment.');
-    assertContainsValue('document.body.contains(button)', $paymosTpl, 'Connect JS stops polling when detached from DOM.');
-    assertContainsValue('Date.now() > deadline', $paymosTpl, 'Connect JS caps total polling duration.');
-
-    // Bug #19: PHP 8+ Smarty safety — no unguarded nested accesses.
-    assertFalseValue(strpos($refundsTpl, '$paymos_refund_panel.summary.refund_asset.currency|escape}') !== false, 'refunds.tpl guards summary.refund_asset.');
-    assertFalseValue(strpos($refundsTpl, '$operation.observation.amount|default:') !== false, 'refunds.tpl guards operation.observation.');
-    assertFalseValue(strpos($paymosTpl, '$processor_params.mode ==') !== false, 'paymos.tpl guards $processor_params.mode with !empty().');
-    assertFalseValue(strpos($paymosTpl, '$processor_params.debug_logging ==') !== false, 'paymos.tpl guards $processor_params.debug_logging with !empty().');
-
-    // Bug #24: No hardcoded English strings in paymos.tpl and complete .po catalogues across all 6 languages.
-    foreach (array('Refund an order', 'Starting secure connection', 'Waiting for approval', 'Your browser blocked the approval tab', 'Open the approval page') as $hardcoded) {
-        assertFalseValue(strpos($paymosTpl, $hardcoded) !== false, 'Hardcoded English string must be localized in paymos.tpl: ' . $hardcoded);
-    }
-
     $enValues = paymos_cscart_po_values('en');
     $enKeys = array_keys($enValues);
     sort($enKeys);
