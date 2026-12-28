@@ -49,6 +49,23 @@ final class Config
         return $mode === 'live' ? 'live' : 'sandbox';
     }
 
+    /**
+     * Return canonical active environment ONLY when explicitly configured in
+     * order-scoped processor params or generated config; returns '' otherwise
+     * so webhook/reconcile paths fail closed rather than defaulting to sandbox.
+     *
+     * @return string
+     */
+    public function explicitEnvironment()
+    {
+        $mode = strtolower($this->scalar($this->params, 'mode'));
+        if ($mode === '') {
+            $mode = strtolower($this->scalar($this->generated, 'mode'));
+        }
+
+        return in_array($mode, array('live', 'sandbox'), true) ? $mode : '';
+    }
+
     public function projectId()
     {
         return $this->environmentValue($this->environment(), 'project_id');

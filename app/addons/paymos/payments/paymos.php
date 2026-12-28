@@ -47,23 +47,17 @@ if (defined('PAYMENT_NOTIFICATION')) {
     $rawBody = is_string($raw) ? $raw : '';
     $signature = \PaymosCsCart\WebhookProcessor::resolveSignatureHeader($_SERVER);
 
-    // Never trust $_REQUEST['order_id'] or unverified JSON on the webhook path.
-    // Use $processor_data only if CS-Cart already loaded a verified Paymos
-    // processor; otherwise WebhookProcessor resolves it AFTER HMAC verification.
-    $processorParams = array();
-    if (isset($processor_data) && is_array($processor_data)
-        && ($processor_data['processor_script'] ?? '') === 'paymos.php'
-        && ($processor_data['addon'] ?? '') === 'paymos'
-        && isset($processor_data['processor_params'])
-        && is_array($processor_data['processor_params'])) {
-        $processorParams = $processor_data['processor_params'];
-    }
-
+    // Never trust $_REQUEST['order_id'], $_REQUEST['payment_id'], or CS-Cart's
+    // ambient $processor_data on the webhook path: CS-Cart core loads
+    // $processor_data from unauthenticated request parameters, so passing it
+    // would let a different Paymos payment method's mode override the real
+    // order's payment method. Always pass array() so WebhookProcessor resolves
+    // order-scoped processor_params AFTER HMAC verification and snapshot lookup.
     $result = (new \PaymosCsCart\WebhookProcessor(
         new \PaymosCsCart\CsCartAdapter(),
         new \PaymosCsCart\InvoiceStore(),
         new \PaymosCsCart\EventStore()
-    ))->handleMode($callbackMode, $rawBody, $signature, $processorParams);
+    ))->handleMode($callbackMode, $rawBody, $signature, array());
 
     http_response_code($result->statusCode());
     echo $result->body();

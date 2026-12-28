@@ -11,6 +11,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
@@ -133,8 +134,16 @@ final class WebhookProcessor
             }
 
             $this->assertPayloadEnvironment($event, $environment);
-            $this->applyVerifiedEvent($event, $environment, $processorParams, true);
+            $mismatchOutcome = null;
+            $this->applyVerifiedEvent($event, $environment, $processorParams, true, $mismatchOutcome);
             $this->commitEvent();
+
+            if ($mismatchOutcome === 'manual_review') {
+                return new CallbackResult(200, 'Manual review: environment_mismatch');
+            }
+            if ($mismatchOutcome === 'ignored') {
+                return new CallbackResult(200, 'Ignored: environment_mismatch');
+            }
 
             return new CallbackResult(200, 'OK');
         } catch (DuplicateEventException $e) {
@@ -204,8 +213,9 @@ final class WebhookProcessor
 
     /**
      * @param array<string, mixed> $processorParams
+     * @param string|null $mismatchOutcome
      */
-    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $processorParams, $reverseVerify)
+    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $processorParams, $reverseVerify, &$mismatchOutcome = null)
     {
         $externalOrderId = $event->externalOrderId();
         if ($externalOrderId === '') {
@@ -217,37 +227,75 @@ final class WebhookProcessor
             throw new \RuntimeException('Paymos CS-Cart invoice snapshot was not found.');
         }
 
-        return $this->applyEventToCsCart($event, $environment, $row, $processorParams, $reverseVerify);
+        return $this->applyEventToCsCart($event, $environment, $row, $processorParams, $reverseVerify, $mismatchOutcome);
     }
 
     /**
      * @param array<string, mixed> $row
      * @param array<string, mixed> $processorParams
+     * @param string|null $mismatchOutcome
      */
-    private function applyEventToCsCart(WebhookEvent $event, $environment, array $row, array $processorParams, $reverseVerify)
+    private function applyEventToCsCart(WebhookEvent $event, $environment, array $row, array $processorParams, $reverseVerify, &$mismatchOutcome = null)
     {
-        return $this->invoiceStore->synchronized($row['cscart_order_id'], function () use ($event, $environment, $row, $processorParams, $reverseVerify) {
+        return $this->invoiceStore->synchronized($row['cscart_order_id'], function () use ($event, $environment, $row, $processorParams, $reverseVerify, &$mismatchOutcome) {
             $fresh = $this->invoiceStore->findByExternalOrderId($event->externalOrderId());
             if (!is_array($fresh) || (int) $fresh['cscart_order_id'] !== (int) $row['cscart_order_id']) {
                 throw new \RuntimeException('Paymos invoice snapshot changed while acquiring its lock.');
             }
-            return $this->applyLockedEventToCsCart($event, $environment, $fresh, $processorParams, $reverseVerify);
+            return $this->applyLockedEventToCsCart($event, $environment, $fresh, $processorParams, $reverseVerify, $mismatchOutcome);
         });
     }
 
-    private function applyLockedEventToCsCart(WebhookEvent $event, $environment, array $row, array $processorParams, $reverseVerify)
+    private function applyLockedEventToCsCart(WebhookEvent $event, $environment, array $row, array $processorParams, $reverseVerify, &$mismatchOutcome = null)
     {
-        // Resolve order processor params AFTER HMAC verification and snapshot lookup
-        // so admin status mappings apply without trusting unauthenticated request inputs.
-        if (count($processorParams) === 0) {
-            $resolved = $this->cscart->getProcessorParams((int) $row['cscart_order_id']);
-            if (is_array($resolved) && count($resolved) > 0) {
-                $processorParams = $resolved;
-            }
+        // Always resolve order-scoped processor params AFTER HMAC verification
+        // and snapshot lookup with priority over any caller-supplied params so
+        // ambient CS-Cart $processor_data from unauthenticated request inputs
+        // can never override the real order's active mode.
+        $resolved = $this->cscart->getProcessorParams((int) $row['cscart_order_id']);
+        if (is_array($resolved) && count($resolved) > 0) {
+            $processorParams = $resolved;
         }
 
         $config = Config::fromProcessorParams($processorParams);
         $this->assertRowMatchesEvent($row, $event, $environment);
+
+        $activeEnvironment = $config->explicitEnvironment();
+        $rowEnvironment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)
+            || !EnvironmentGuard::isSettlementAllowed($rowEnvironment, $activeEnvironment)) {
+            $action = StatusMapper::invoiceAction($event->type(), $event->status());
+            $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $activeEnvironment);
+            $isSettlement = ($action === StatusMapper::ACTION_PAYMENT_COMPLETE);
+            $mismatchOutcome = $isSettlement ? 'manual_review' : 'ignored';
+
+            $this->cscart->log(
+                $isSettlement
+                    ? 'Paymos CS-Cart blocked settlement due to environment mismatch.'
+                    : 'Paymos CS-Cart ignored event due to environment mismatch.',
+                array(
+                    'reason' => 'environment_mismatch',
+                    'invoice_id' => $event->invoiceId(),
+                    'order_id' => (int) $row['cscart_order_id'],
+                    'attempt_environment' => EnvironmentGuard::normalize($environment),
+                    'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                    'event_type' => $event->type(),
+                    'note' => $note,
+                )
+            );
+
+            if ($isSettlement) {
+                $order = $this->cscart->getOrder((int) $row['cscart_order_id']);
+                if (count($order) > 0) {
+                    $this->cscart->notePayment((int) $row['cscart_order_id'], array(
+                        'reason_text' => $note,
+                        'transaction_id' => $this->transactionId($event),
+                    ));
+                }
+            }
+
+            return false;
+        }
 
         if (StatusMapper::invoiceAction($event->type(), $event->status()) !== StatusMapper::ACTION_NOTE_PAID_LATE
             && StatusMapper::isFinalStatus(isset($row['status']) ? (string) $row['status'] : '')) {
@@ -423,15 +471,9 @@ final class WebhookProcessor
     {
         $payload = $event->toArray();
         $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
-        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
-            throw new \DomainException('Webhook payload is missing strict boolean is_test.');
-        }
-
-        if ($environment === 'sandbox' && $data['is_test'] !== true) {
-            throw new \DomainException('Sandbox webhook payload is not marked as test.');
-        }
-        if ($environment === 'live' && $data['is_test'] !== false) {
-            throw new \DomainException('Live webhook payload is marked as test.');
+        $isTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
+            throw new \DomainException('Webhook payload is_test does not match verified environment.');
         }
     }
 

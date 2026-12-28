@@ -563,3 +563,271 @@ function test_cscart_webhook_answers_409_while_the_event_is_still_being_processe
     assertSameValue(true, array_key_exists('evt_inflight', $events->events), 'the retry must not release the lock the first delivery still holds.');
     assertSameValue(0, count($adapter->finished), 'nothing may be applied while the event is in flight.');
 }
+
+function test_cscart_webhook_blocks_sandbox_settlement_in_live_mode_including_multivendor_children()
+{
+    paymos_cscart_reset_test_state();
+    paymos_cscart_write_generated_config("array(
+        'config_version' => 2,
+        'environments' => array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+            ),
+            'live' => array(
+                'base_url' => 'https://api.paymos.live',
+                'api_key' => 'pk_live_123',
+                'api_secret' => 'sk_live_123',
+                'project_id' => 'prj_live_123',
+                'webhook_secret' => 'whsec_live',
+            ),
+        ),
+    )");
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'cscart_order_id' => 100,
+        'paymos_invoice_id' => 'inv_123',
+        'external_order_id' => 'cscart_100_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://paymos.test/pay/inv_123',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+
+    $adapter = new FakeCsCartAdapter();
+    $adapter->orders[100] = cscart_order(array('order_id' => 100, 'status' => 'T', 'is_parent_order' => 'Y'));
+    $adapter->childOrdersByParent[100] = array(
+        array('order_id' => 101, 'status' => 'O', 'parent_order_id' => 100),
+        array('order_id' => 102, 'status' => 'O', 'parent_order_id' => 100),
+    );
+    // Simulate production payments/paymos.php path: empty initial processorParams,
+    // resolved per-order after HMAC verification showing mode='live'.
+    $adapter->processorParamsByOrder[100] = cscart_processor_params(array('mode' => 'live'));
+
+    $events = new CommitAwareTestEventStore();
+    $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('Cross-env mismatch must block before reverse verification.');
+    });
+
+    $body = json_encode(cscart_invoice_event('evt_sbx_in_live_mv', 'invoice.paid', 'paid', array(
+        'data' => array('order' => array('external_id' => 'cscart_100_0')),
+    )));
+    $sig = cscart_signed_header('whsec_sandbox', $body, 1709000000);
+
+    $first = $processor->handle($body, $sig, array(), 1709000000);
+    assertSameValue(200, $first->statusCode(), 'Sandbox paid during live mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $first->body(), 'Response must indicate environment_mismatch.');
+    assertTrueValue(!empty($events->events['evt_sbx_in_live_mv']), 'Mismatch event must commit dedup to avoid retry storm.');
+    assertSameValue(0, count($adapter->finished), 'Sandbox paid during live mode must NEVER call finishPayment.');
+    assertSameValue('O', $adapter->childOrdersByParent[100][0]['status'], 'First Multi-Vendor child order must stay Open (O).');
+    assertSameValue('O', $adapter->childOrdersByParent[100][1]['status'], 'Second Multi-Vendor child order must stay Open (O).');
+    assertSameValue('awaiting_client', $store->findByExternalOrderId('cscart_100_0')['status'], 'Snapshot must remain non-paid.');
+    assertSameValue(1, count($adapter->noted), 'Settlement mismatch must record manual-review note via notePayment.');
+    assertContainsValue('sandbox', $adapter->noted[0]['response']['reason_text'], 'Review note must name attempt environment.');
+    assertContainsValue('live', $adapter->noted[0]['response']['reason_text'], 'Review note must name active environment.');
+    assertSameValue('environment_mismatch', $adapter->logs[0]['context']['reason'], 'Mismatch must be logged.');
+
+    // Duplicate redelivery is acknowledged cleanly without re-noting or finishing.
+    $second = $processor->handle($body, $sig, array(), 1709000000);
+    assertSameValue(200, $second->statusCode(), 'Retry of committed mismatch event returns 200.');
+    assertTrueValue($second->isDuplicate(), 'Retry is deduplicated.');
+    assertSameValue(0, count($adapter->finished), 'Retry never calls finishPayment.');
+    assertSameValue(1, count($adapter->noted), 'Retry does not duplicate review note.');
+
+    // Non-settlement sandbox event while mode=live is ignored without mutating order or snapshot.
+    $confBody = json_encode(cscart_invoice_event('evt_sbx_conf_in_live', 'invoice.confirming', 'confirming', array(
+        'data' => array('order' => array('external_id' => 'cscart_100_0')),
+    )));
+    $confRes = $processor->handle($confBody, cscart_signed_header('whsec_sandbox', $confBody, 1709000000), array(), 1709000000);
+    assertSameValue(200, $confRes->statusCode(), 'Non-settlement mismatch returns 200.');
+    assertSameValue(0, count($adapter->finished), 'Non-settlement mismatch never calls finishPayment.');
+    assertSameValue('awaiting_client', $store->findByExternalOrderId('cscart_100_0')['status'], 'Non-settlement mismatch leaves snapshot untouched.');
+}
+
+function test_cscart_webhook_holds_live_settlement_when_active_mode_is_sandbox()
+{
+    paymos_cscart_reset_test_state();
+    paymos_cscart_write_generated_config("array(
+        'config_version' => 2,
+        'environments' => array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+            ),
+            'live' => array(
+                'base_url' => 'https://api.paymos.live',
+                'api_key' => 'pk_live_123',
+                'api_secret' => 'sk_live_123',
+                'project_id' => 'prj_live_123',
+                'webhook_secret' => 'whsec_live',
+            ),
+        ),
+    )");
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'cscart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_live_42',
+        'external_order_id' => 'cscart_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://paymos.live/pay/inv_live_42',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+
+    $adapter = new FakeCsCartAdapter();
+    $adapter->orders[42]['status'] = 'O';
+    $events = new CommitAwareTestEventStore();
+    $processor = new WebhookProcessor($adapter, $store, $events);
+
+    $body = json_encode(cscart_invoice_event('evt_live_in_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_42',
+            'project_id' => 'prj_live_123',
+            'is_test' => false,
+        ),
+    )));
+    $result = $processor->handle(
+        $body,
+        cscart_signed_header('whsec_live', $body, 1709000000),
+        cscart_processor_params(array('mode' => 'sandbox')),
+        1709000000
+    );
+
+    assertSameValue(200, $result->statusCode(), 'Live paid during sandbox mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Response must report environment_mismatch.');
+    assertSameValue(0, count($adapter->finished), 'Live paid during sandbox mode must not call finishPayment.');
+    assertSameValue('O', $adapter->orders[42]['status'], 'Order must stay Open (O), neither paid nor failed/cancelled.');
+    assertSameValue('awaiting_client', $store->findByExternalOrderId('cscart_42_0')['status'], 'Snapshot must remain open.');
+    assertSameValue(1, count($adapter->noted), 'Live-in-sandbox must record manual-review note.');
+    assertContainsValue('inv_live_42', $adapter->noted[0]['response']['reason_text'], 'Review note must name the live Paymos invoice.');
+}
+
+function test_cscart_webhook_order_scoped_params_override_ambient_caller_params()
+{
+    paymos_cscart_reset_test_state();
+    paymos_cscart_write_generated_config("array(
+        'config_version' => 2,
+        'environments' => array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+            ),
+            'live' => array(
+                'base_url' => 'https://api.paymos.live',
+                'api_key' => 'pk_live_123',
+                'api_secret' => 'sk_live_123',
+                'project_id' => 'prj_live_123',
+                'webhook_secret' => 'whsec_live',
+            ),
+        ),
+    )");
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'cscart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_123',
+        'external_order_id' => 'cscart_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://paymos.test/pay/inv_123',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+
+    $adapter = new FakeCsCartAdapter();
+    $adapter->orders[42]['status'] = 'O';
+    // Order #42 belongs to a LIVE payment method, even if caller passes ambient sandbox params
+    // loaded from an attacker-supplied $_REQUEST['order_id'] / $_REQUEST['payment_id'].
+    $adapter->processorParamsByOrder[42] = cscart_processor_params(array('mode' => 'live'));
+
+    $events = new CommitAwareTestEventStore();
+    $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('Order-scoped live mode must block before reverse verification.');
+    });
+
+    $body = json_encode(cscart_invoice_event('evt_ambient_bypass', 'invoice.paid', 'paid'));
+    $result = $processor->handle(
+        $body,
+        cscart_signed_header('whsec_sandbox', $body, 1709000000),
+        cscart_processor_params(array('mode' => 'sandbox')),
+        1709000000
+    );
+
+    assertSameValue(200, $result->statusCode(), 'Ambient sandbox params must not bypass order-scoped live mode.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Response must report environment_mismatch.');
+    assertSameValue(0, count($adapter->finished), 'finishPayment must NOT be called when order-scoped mode is live.');
+    assertSameValue('O', $adapter->orders[42]['status'], 'Order must remain Open.');
+    assertSameValue(1, count($adapter->noted), 'Manual-review note must be recorded.');
+}
+
+function test_cscart_webhook_fails_closed_when_order_processor_params_missing_explicit_mode()
+{
+    paymos_cscart_reset_test_state();
+    paymos_cscart_write_generated_config("array(
+        'config_version' => 2,
+        'environments' => array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+            ),
+        ),
+    )");
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'cscart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_123',
+        'external_order_id' => 'cscart_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://paymos.test/pay/inv_123',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+
+    $adapter = new FakeCsCartAdapter();
+    $adapter->orders[42]['status'] = 'O';
+    // Payment method deleted/replaced: getProcessorParams(42) returns [] and generated config has no top-level mode.
+    $events = new CommitAwareTestEventStore();
+    $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('Missing explicit mode must fail closed before reverse verification.');
+    });
+
+    $body = json_encode(cscart_invoice_event('evt_missing_mode', 'invoice.paid', 'paid'));
+    $result = $processor->handle(
+        $body,
+        cscart_signed_header('whsec_sandbox', $body, 1709000000),
+        array(),
+        1709000000
+    );
+
+    assertSameValue(200, $result->statusCode(), 'Missing explicit mode must fail closed with non-5xx 200.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Response must report environment_mismatch.');
+    assertSameValue(0, count($adapter->finished), 'Missing explicit mode must NEVER default to sandbox and finish order.');
+    assertSameValue('O', $adapter->orders[42]['status'], 'Order must stay Open.');
+    assertSameValue(1, count($adapter->noted), 'Manual-review note must be recorded.');
+}
