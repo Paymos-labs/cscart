@@ -245,14 +245,17 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if (empty($data['invoice_id']) && empty($data['mode'])) {
             return false;
         }
-        $intent = isset($data['external_order_id']) && is_string($data['external_order_id'])
+        $intent = isset($data['external_order_id']) && is_string($data['external_order_id']) && $data['external_order_id'] !== ''
             ? $this->store->findByExternalId($data['external_order_id']) : null;
+        if ($intent === null && isset($data['withdrawal_id']) && is_string($data['withdrawal_id']) && $data['withdrawal_id'] !== '') {
+            $intent = $this->store->findByWithdrawalId($data['withdrawal_id']);
+        }
         if ($intent === null) {
-            $this->reconcileUnbound($data, $environment);
-            return true;
+            return $this->reconcileUnbound($data, $environment, true);
         }
         if (($data['invoice_id'] ?? null) !== $intent->invoiceId()
             || (isset($data['project_id']) && $data['project_id'] !== $intent->projectId())
+            || ($data['external_order_id'] ?? null) !== $intent->externalOrderId()
             || ($data['mode'] ?? null) !== $intent->mode() || $environment !== $intent->environment()
             || ($data['is_test'] ?? null) !== ($environment === 'sandbox')
             || !isset($data['withdrawal_id']) || !is_string($data['withdrawal_id']) || $data['withdrawal_id'] === ''
@@ -540,15 +543,31 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
     }
 
-    private function reconcileUnbound(array $signal, string $environment): void
+    private function reconcileUnbound(array $signal, string $environment, bool $ignoreUnknown = false): bool
     {
+        // Check CS-Cart invoice ownership by invoice_id BEFORE requiring external_order_id so
+        // foreign refund webhooks (with or without external_order_id) are cleanly ignored with
+        // HTTP 200 instead of throwing DomainException and triggering a 16-hour retry storm.
+        $invoiceId = isset($signal['invoice_id']) && is_string($signal['invoice_id']) ? trim($signal['invoice_id']) : '';
+        if ($invoiceId === '') {
+            if ($ignoreUnknown) {
+                return false;
+            }
+            throw new \DomainException('refund_callback_scope_mismatch');
+        }
+        $mapping = $this->store->invoiceMapping($invoiceId);
+        if ($mapping === null) {
+            if ($ignoreUnknown) {
+                return false;
+            }
+            throw new \DomainException('refund_callback_scope_mismatch');
+        }
         foreach (array('withdrawal_id', 'invoice_id', 'mode', 'external_order_id') as $field) {
             if (!isset($signal[$field]) || !is_string($signal[$field]) || $signal[$field] === '') {
                 throw new \DomainException('refund_callback_scope_mismatch');
             }
         }
-        $mapping = $this->store->invoiceMapping($signal['invoice_id']);
-        if ($mapping === null || (isset($signal['project_id']) && $mapping['project_id'] !== $signal['project_id']) || $mapping['environment'] !== $environment
+        if ((isset($signal['project_id']) && $mapping['project_id'] !== $signal['project_id']) || $mapping['environment'] !== $environment
             || ($signal['is_test'] ?? null) !== ($environment === 'sandbox')) {
             throw new \DomainException('refund_callback_scope_mismatch');
         }
@@ -575,6 +594,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
             $this->store->observeUnbound($orderId, $refund);
         });
+        return true;
     }
 
     private function orderId(RefundIntent $intent): int

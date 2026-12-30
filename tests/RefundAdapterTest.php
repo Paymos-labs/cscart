@@ -26,6 +26,9 @@ final class CsCartRefundTestDb extends RefundDatabase
     public $intents = array();
     public $projections = array();
     public $unbound = array();
+    public $invoices = array(
+        'inv_123' => array('cscart_order_id' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox'),
+    );
     public $installation = array();
     public $locked = false;
     public $owned = true;
@@ -145,8 +148,11 @@ final class CsCartRefundTestDb extends RefundDatabase
             if ($this->installation) {
                 $rows[] = $this->installation;
             }
-        } elseif (preg_match('/^SELECT \* FROM `?cscart_paymos_invoices`? WHERE paymos_invoice_id =/s', $sql)) {
-            $rows[] = array('cscart_order_id' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox');
+        } elseif (preg_match("/^SELECT \* FROM `?cscart_paymos_invoices`? WHERE paymos_invoice_id = '((?:\\\\.|[^'])*)'/s", $sql, $invMatch)) {
+            $invId = stripslashes($invMatch[1]);
+            if (isset($this->invoices[$invId])) {
+                $rows[] = $this->invoices[$invId];
+            }
         } elseif (preg_match('/^INSERT INTO `?cscart_paymos_refund_(intent|projection|unbound)`?\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$/s', $sql, $match)) {
             $table = $match[1] === 'intent' ? 'intents' : ($match[1] === 'projection' ? 'projections' : 'unbound');
             $data = $this->parseValuesTuple($match[2], $match[3]);
@@ -869,5 +875,122 @@ function test_cscart_refund_accepted_refund_survives_a_temporary_reverse_read_fa
         assertSameValue('completed', $after->cashState(), $status . ': the cash refund is completed.');
         assertSameValue('applied', $after->projectionState(), $status . ': the refund is projected into CS-Cart.');
         assertSameValue(1, count($http->posts), $status . ': no second refund is sent.');
+    }
+}
+
+function test_cscart_refund_foreign_webhook_ignored_with_and_without_external_order_id_while_known_mismatch_rejects()
+{
+    // R6-A5-05 / W5-PR-07: Unknown foreign invoice_id must be checked BEFORE requiring
+    // external_order_id and cleanly return false (no DomainException) on the webhook path,
+    // while scope/environment mismatches or missing fields on a KNOWN CS-Cart invoice still reject.
+    list($db, $store, $adapter, $http) = cscart_refund_fixture();
+
+    // 1. Unknown foreign invoice WITH external_order_id -> cleanly ignored (false, 0 reads, 0 unbound rows)
+    $foreignWithExt = new WebhookEvent(array(
+        'event_type' => 'withdrawal.completed',
+        'data' => array(
+            'withdrawal_id' => 'wd_foreign_1',
+            'invoice_id' => 'inv_foreign_unknown',
+            'project_id' => 'prj_foreign',
+            'external_order_id' => 'other-store-refund-1',
+            'mode' => 'full',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    assertFalseValue(
+        $adapter->handleVerifiedWebhook($foreignWithExt, 'sandbox'),
+        'Foreign refund webhook with external_order_id must return clean ignore (false).'
+    );
+
+    // 2. Unknown foreign invoice WITHOUT external_order_id -> cleanly ignored (false, no DomainException)
+    $foreignWithoutExt = new WebhookEvent(array(
+        'event_type' => 'withdrawal.completed',
+        'data' => array(
+            'withdrawal_id' => 'wd_foreign_2',
+            'invoice_id' => 'inv_foreign_unknown_2',
+            'mode' => 'overpayment',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    assertFalseValue(
+        $adapter->handleVerifiedWebhook($foreignWithoutExt, 'sandbox'),
+        'Foreign refund webhook without external_order_id must return clean ignore (false).'
+    );
+
+    // 3. Unknown foreign webhook with mode set but empty/missing invoice_id -> cleanly ignored
+    $foreignNoInvoice = new WebhookEvent(array(
+        'event_type' => 'withdrawal.completed',
+        'data' => array(
+            'withdrawal_id' => 'wd_foreign_3',
+            'mode' => 'full',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    assertFalseValue(
+        $adapter->handleVerifiedWebhook($foreignNoInvoice, 'sandbox'),
+        'Foreign refund webhook without invoice_id must return clean ignore (false).'
+    );
+
+    assertSameValue(0, $http->reads, 'Ignored foreign refund webhooks must not issue GET reads.');
+    assertSameValue(array(), $db->unbound, 'Ignored foreign refund webhooks must not record unbound CS-Cart rows.');
+
+    // 4. Known CS-Cart invoice ('inv_123') with environment, project, is_test, or missing external_order_id mismatch STILL throws DomainException
+    $knownBadCases = array(
+        'env_mismatch' => array(
+            'env' => 'live',
+            'data' => array(
+                'withdrawal_id' => 'wd_known_env',
+                'invoice_id' => 'inv_123',
+                'project_id' => 'prj_123',
+                'external_order_id' => 'ext-known-env',
+                'mode' => 'full',
+                'is_test' => false,
+            ),
+        ),
+        'project_mismatch' => array(
+            'env' => 'sandbox',
+            'data' => array(
+                'withdrawal_id' => 'wd_known_prj',
+                'invoice_id' => 'inv_123',
+                'project_id' => 'prj_wrong',
+                'external_order_id' => 'ext-known-prj',
+                'mode' => 'full',
+                'is_test' => true,
+            ),
+        ),
+        'is_test_mismatch' => array(
+            'env' => 'sandbox',
+            'data' => array(
+                'withdrawal_id' => 'wd_known_test',
+                'invoice_id' => 'inv_123',
+                'project_id' => 'prj_123',
+                'external_order_id' => 'ext-known-test',
+                'mode' => 'full',
+                'is_test' => false,
+            ),
+        ),
+        'missing_external_order_id' => array(
+            'env' => 'sandbox',
+            'data' => array(
+                'withdrawal_id' => 'wd_known_no_ext',
+                'invoice_id' => 'inv_123',
+                'project_id' => 'prj_123',
+                'mode' => 'full',
+                'is_test' => true,
+            ),
+        ),
+    );
+    foreach ($knownBadCases as $label => $spec) {
+        $ev = new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $spec['data']));
+        $threwDomain = false;
+        try {
+            $adapter->handleVerifiedWebhook($ev, $spec['env']);
+        } catch (\DomainException $e) {
+            $threwDomain = ($e->getMessage() === 'refund_callback_scope_mismatch');
+        }
+        assertTrueValue($threwDomain, 'Known CS-Cart order mismatch (' . $label . ') must still throw DomainException(refund_callback_scope_mismatch).');
     }
 }

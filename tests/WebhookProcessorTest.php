@@ -831,3 +831,450 @@ function test_cscart_webhook_fails_closed_when_order_processor_params_missing_ex
     assertSameValue('O', $adapter->orders[42]['status'], 'Order must stay Open.');
     assertSameValue(1, count($adapter->noted), 'Manual-review note must be recorded.');
 }
+
+function test_cscart_webhook_blocks_reopening_terminal_non_open_single_and_multivendor_orders()
+{
+    // R6-A5-04: invoice.paid must NEVER reopen a Cancelled ('I'), Declined ('D'), Failed ('F'),
+    // or custom configured cancelled/failed CS-Cart order (single or Multi-Vendor child).
+    $singleCases = array(
+        array('status' => 'I', 'params' => cscart_processor_params()),
+        array('status' => 'D', 'params' => cscart_processor_params()),
+        array('status' => 'F', 'params' => cscart_processor_params()),
+        array('status' => 'X', 'params' => cscart_processor_params(array('cancelled_status' => 'X'))),
+        array('status' => 'Y', 'params' => cscart_processor_params(array('failed_status' => 'Y'))),
+    );
+
+    foreach ($singleCases as $idx => $case) {
+        paymos_cscart_reset_test_state();
+        paymos_cscart_write_generated_config("array(
+            'mode' => 'sandbox',
+            'environments' => array(
+                'sandbox' => array(
+                    'api_key' => 'pk_test_123',
+                    'api_secret' => 'sk_test_123',
+                    'project_id' => 'prj_123',
+                    'webhook_secret' => 'whsec_sandbox',
+                ),
+            ),
+        )");
+
+        $store = new InMemoryInvoiceStore();
+        $store->save(array(
+            'cscart_order_id' => 42,
+            'paymos_invoice_id' => 'inv_123',
+            'external_order_id' => 'cscart_42_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://paymos.test/pay/inv_123',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        ));
+
+        $adapter = new FakeCsCartAdapter();
+        $adapter->orders[42]['status'] = $case['status'];
+        $adapter->processorParamsByOrder[42] = $case['params'];
+        $events = new CommitAwareTestEventStore();
+        $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+            return cscart_reverse_verification_client('paid');
+        });
+
+        $eventId = 'evt_terminal_single_' . $idx;
+        $body = json_encode(cscart_invoice_event($eventId, 'invoice.paid', 'paid'));
+        $result = $processor->handle($body, cscart_signed_header('whsec_sandbox', $body, 1709000000), $case['params'], 1709000000);
+
+        assertSameValue(200, $result->statusCode(), 'Terminal non-open order status ' . $case['status'] . ' must ack with 200.');
+        assertTrueValue(!empty($events->events[$eventId]), 'Terminal non-open order event must commit dedup.');
+        assertSameValue(0, count($adapter->finished), 'Terminal non-open order status ' . $case['status'] . ' must NEVER call finishPayment.');
+        assertSameValue($case['status'], $adapter->orders[42]['status'], 'Terminal non-open order status ' . $case['status'] . ' must remain unchanged.');
+        assertSameValue(1, count($adapter->noted), 'Terminal non-open order status ' . $case['status'] . ' must record manual-review note via notePayment.');
+        assertContainsValue('inv_123', $adapter->noted[0]['response']['reason_text'], 'Manual-review note must reference the Paymos invoice.');
+        assertContainsValue($case['status'], $adapter->noted[0]['response']['reason_text'], 'Manual-review note must name the terminal order status.');
+    }
+
+    // Multi-Vendor parent order (status='T', is_parent_order='Y') with any child in I/D/F must NOT call finishPayment
+    foreach (array('I', 'D', 'F') as $mvStatus) {
+        paymos_cscart_reset_test_state();
+        paymos_cscart_write_generated_config("array(
+            'mode' => 'sandbox',
+            'environments' => array(
+                'sandbox' => array(
+                    'api_key' => 'pk_test_123',
+                    'api_secret' => 'sk_test_123',
+                    'project_id' => 'prj_123',
+                    'webhook_secret' => 'whsec_sandbox',
+                ),
+            ),
+        )");
+
+        $store = new InMemoryInvoiceStore();
+        $store->save(array(
+            'cscart_order_id' => 100,
+            'paymos_invoice_id' => 'inv_mv_100',
+            'external_order_id' => 'cscart_100_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://paymos.test/pay/inv_mv_100',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        ));
+
+        $adapter = new FakeCsCartAdapter();
+        $adapter->orders[100] = cscart_order(array('order_id' => 100, 'status' => 'T', 'is_parent_order' => 'Y'));
+        $adapter->childOrdersByParent[100] = array(
+            array('order_id' => 101, 'status' => 'O', 'parent_order_id' => 100),
+            array('order_id' => 102, 'status' => $mvStatus, 'parent_order_id' => 100),
+        );
+        $adapter->processorParamsByOrder[100] = cscart_processor_params();
+
+        $events = new CommitAwareTestEventStore();
+        $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+            return cscart_reverse_verification_client('paid', array(
+                'invoice_id' => 'inv_mv_100',
+                'order' => array('external_id' => 'cscart_100_0'),
+            ));
+        });
+
+        $eventId = 'evt_terminal_mv_' . $mvStatus;
+        $body = json_encode(cscart_invoice_event($eventId, 'invoice.paid', 'paid', array(
+            'data' => array(
+                'invoice_id' => 'inv_mv_100',
+                'order' => array('external_id' => 'cscart_100_0'),
+            ),
+        )));
+        $result = $processor->handle($body, cscart_signed_header('whsec_sandbox', $body, 1709000000), cscart_processor_params(), 1709000000);
+
+        assertSameValue(200, $result->statusCode(), 'Multi-Vendor child terminal status ' . $mvStatus . ' must ack with 200.');
+        assertTrueValue(!empty($events->events[$eventId]), 'Multi-Vendor terminal guard must commit dedup.');
+        assertSameValue(0, count($adapter->finished), 'Multi-Vendor child terminal status ' . $mvStatus . ' must NEVER call finishPayment.');
+        assertSameValue('O', $adapter->childOrdersByParent[100][0]['status'], 'Open sibling child order must remain unchanged.');
+        assertSameValue($mvStatus, $adapter->childOrdersByParent[100][1]['status'], 'Terminal child order must remain in ' . $mvStatus . '.');
+        assertSameValue(1, count($adapter->noted), 'Multi-Vendor terminal guard must record manual-review note via notePayment.');
+    }
+}
+
+function test_cscart_webhook_ignores_foreign_refund_with_200_and_commits_dedup()
+{
+    // R6-A5-05 / W5-PR-07: Signed withdrawal.* refund webhooks for unknown foreign invoices
+    // (both WITH and WITHOUT external_order_id) must be cleanly ignored with HTTP 200 and
+    // committed dedup (no HTTP 400 retry storm), while known-order mismatches still return 400.
+    foreach (array('with_external_order_id' => 'other-store-refund-1', 'without_external_order_id' => null) as $case => $extId) {
+        paymos_cscart_reset_test_state();
+        PaymosCsCart\Config::useConfigForTests(array(
+            'environments' => array(
+                'sandbox' => array('webhook_secret' => 'whsec_sandbox'),
+                'live' => array('webhook_secret' => 'whsec_live'),
+            ),
+        ));
+
+        list($db, $store, $refundAdapter, $http) = cscart_refund_fixture();
+        $events = new CommitAwareTestEventStore();
+        $native = new FakeCsCartAdapter();
+        $processor = new WebhookProcessor($native, new InMemoryInvoiceStore(), $events, null, $refundAdapter);
+
+        $data = array(
+            'withdrawal_id' => 'wd_foreign_' . $case,
+            'invoice_id' => 'inv_foreign_999',
+            'project_id' => 'prj_other_store',
+            'mode' => 'full',
+            'status' => 'completed',
+            'is_test' => true,
+            'amount' => '50',
+            'currency' => 'USDT',
+            'network' => 'TRC20',
+        );
+        if ($extId !== null) {
+            $data['external_order_id'] = $extId;
+        }
+        $eventId = 'evt_foreign_refund_' . $case;
+        $body = json_encode(array(
+            'event_id' => $eventId,
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => 1709000000,
+            'data' => $data,
+        ));
+        $sig = cscart_signed_header('whsec_sandbox', $body, 1709000000);
+
+        $first = $processor->handle($body, $sig, cscart_processor_params(), 1709000000);
+        assertSameValue(200, $first->statusCode(), 'Foreign refund (' . $case . ') must return HTTP 200, not 400 retry storm.');
+        assertTrueValue(!empty($events->events[$eventId]), 'Foreign refund (' . $case . ') must commit dedup.');
+        assertSameValue(0, count($db->unbound), 'Foreign refund (' . $case . ') must not persist unbound CS-Cart rows.');
+        assertSameValue(0, $http->reads, 'Foreign refund (' . $case . ') must not trigger reverse API reads.');
+
+        $dup = $processor->handle($body, $sig, cscart_processor_params(), 1709000000);
+        assertSameValue(200, $dup->statusCode(), 'Redelivered foreign refund (' . $case . ') returns 200.');
+        assertTrueValue($dup->isDuplicate(), 'Redelivered foreign refund (' . $case . ') is deduplicated.');
+    }
+
+    // Known CS-Cart invoice ('inv_123' in sandbox) receiving a LIVE-signed refund webhook still fails closed with HTTP 400
+    paymos_cscart_reset_test_state();
+    PaymosCsCart\Config::useConfigForTests(array(
+        'environments' => array(
+            'sandbox' => array('webhook_secret' => 'whsec_sandbox'),
+            'live' => array('webhook_secret' => 'whsec_live'),
+        ),
+    ));
+    list($db, $store, $refundAdapter) = cscart_refund_fixture();
+    $events = new CommitAwareTestEventStore();
+    $processor = new WebhookProcessor(new FakeCsCartAdapter(), new InMemoryInvoiceStore(), $events, null, $refundAdapter);
+    $mismatchBody = json_encode(array(
+        'event_id' => 'evt_known_order_env_mismatch',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'withdrawal_id' => 'wd_mismatch_live',
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'external_order_id' => 'dashboard-live-mismatch',
+            'mode' => 'full',
+            'status' => 'completed',
+            'is_test' => false,
+            'amount' => '120',
+            'currency' => 'USDT',
+            'network' => 'TRC20',
+        ),
+    ));
+    $mismatchRes = $processor->handle(
+        $mismatchBody,
+        cscart_signed_header('whsec_live', $mismatchBody, 1709000000),
+        cscart_processor_params(),
+        1709000000
+    );
+    assertSameValue(400, $mismatchRes->statusCode(), 'Known CS-Cart order environment mismatch must still return HTTP 400.');
+    assertFalseValue(isset($events->events['evt_known_order_env_mismatch']), 'Rejected known-order mismatch must release event claim.');
+}
+
+function test_cscart_webhook_confirming_then_paid_never_reopens_terminal_single_or_multivendor_order()
+{
+    // R7-A4-01: real on-chain payments deliver invoice.confirming BEFORE invoice.paid.
+    // Neither invoice.confirming nor the subsequent invoice.paid may reopen a Cancelled ('I'),
+    // Declined ('D'), Failed ('F'), or custom cancelled/failed order (single or Multi-Vendor).
+    $singleCases = array(
+        array('status' => 'I', 'params' => cscart_processor_params()),
+        array('status' => 'D', 'params' => cscart_processor_params()),
+        array('status' => 'F', 'params' => cscart_processor_params()),
+        array('status' => 'X', 'params' => cscart_processor_params(array('cancelled_status' => 'X'))),
+        array('status' => 'Y', 'params' => cscart_processor_params(array('failed_status' => 'Y'))),
+    );
+
+    foreach ($singleCases as $idx => $case) {
+        paymos_cscart_reset_test_state();
+        paymos_cscart_write_generated_config("array(
+            'mode' => 'sandbox',
+            'environments' => array(
+                'sandbox' => array(
+                    'api_key' => 'pk_test_123',
+                    'api_secret' => 'sk_test_123',
+                    'project_id' => 'prj_123',
+                    'webhook_secret' => 'whsec_sandbox',
+                ),
+            ),
+        )");
+
+        $store = new InMemoryInvoiceStore();
+        $store->save(array(
+            'cscart_order_id' => 42,
+            'paymos_invoice_id' => 'inv_123',
+            'external_order_id' => 'cscart_42_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://paymos.test/pay/inv_123',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        ));
+
+        $adapter = new FakeCsCartAdapter();
+        $adapter->orders[42]['status'] = $case['status'];
+        $adapter->processorParamsByOrder[42] = $case['params'];
+        $events = new CommitAwareTestEventStore();
+        $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+            return cscart_reverse_verification_client('paid');
+        });
+
+        // Step 1: invoice.confirming arrives while order is terminal non-open
+        $confBody = json_encode(cscart_invoice_event('evt_r7_conf_' . $idx, 'invoice.confirming', 'confirming'));
+        $confRes = $processor->handle($confBody, cscart_signed_header('whsec_sandbox', $confBody, 1709000000), $case['params'], 1709000000);
+        assertSameValue(200, $confRes->statusCode(), 'Confirming on terminal status ' . $case['status'] . ' must ack 200.');
+        assertSameValue(0, count($adapter->finished), 'Confirming must NEVER call finishPayment on terminal status ' . $case['status'] . '.');
+        assertSameValue($case['status'], $adapter->orders[42]['status'], 'Confirming must NEVER reopen order status ' . $case['status'] . '.');
+        assertSameValue(1, count($adapter->noted), 'Confirming on terminal order must record manual-review note.');
+        assertSameValue('awaiting_client', $store->findByExternalOrderId('cscart_42_0')['status'], 'Non-terminal confirming must not overwrite invoice snapshot status.');
+
+        // Step 2: invoice.paid arrives next — order is STILL terminal, so payment MUST STILL be blocked!
+        $paidBody = json_encode(cscart_invoice_event('evt_r7_paid_' . $idx, 'invoice.paid', 'paid'));
+        $paidRes = $processor->handle($paidBody, cscart_signed_header('whsec_sandbox', $paidBody, 1709000001), $case['params'], 1709000001);
+        assertSameValue(200, $paidRes->statusCode(), 'Subsequent paid on terminal status ' . $case['status'] . ' must ack 200.');
+        assertSameValue(0, count($adapter->finished), 'Subsequent paid must NEVER call finishPayment after confirming on ' . $case['status'] . '.');
+        assertSameValue($case['status'], $adapter->orders[42]['status'], 'Order must stay in terminal status ' . $case['status'] . '.');
+        assertSameValue(2, count($adapter->noted), 'Both confirming and paid must leave manual-review notes.');
+        assertSameValue('paid', $store->findByExternalOrderId('cscart_42_0')['status'], 'Terminal paid status must be persisted in snapshot.');
+    }
+
+    // Multi-Vendor parent order (status='T') with one terminal child ('I'/'D'/'F') and one open child ('O')
+    foreach (array('I', 'D', 'F') as $mvStatus) {
+        paymos_cscart_reset_test_state();
+        paymos_cscart_write_generated_config("array(
+            'mode' => 'sandbox',
+            'environments' => array(
+                'sandbox' => array(
+                    'api_key' => 'pk_test_123',
+                    'api_secret' => 'sk_test_123',
+                    'project_id' => 'prj_123',
+                    'webhook_secret' => 'whsec_sandbox',
+                ),
+            ),
+        )");
+
+        $store = new InMemoryInvoiceStore();
+        $store->save(array(
+            'cscart_order_id' => 100,
+            'paymos_invoice_id' => 'inv_mv_100',
+            'external_order_id' => 'cscart_100_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://paymos.test/pay/inv_mv_100',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        ));
+
+        $adapter = new FakeCsCartAdapter();
+        $adapter->orders[100] = cscart_order(array('order_id' => 100, 'status' => 'T', 'is_parent_order' => 'Y'));
+        $adapter->childOrdersByParent[100] = array(
+            array('order_id' => 101, 'status' => 'O', 'parent_order_id' => 100),
+            array('order_id' => 102, 'status' => $mvStatus, 'parent_order_id' => 100),
+        );
+        $adapter->processorParamsByOrder[100] = cscart_processor_params();
+        $events = new CommitAwareTestEventStore();
+        $processor = new WebhookProcessor($adapter, $store, $events, static function () {
+            return cscart_reverse_verification_client('paid', array(
+                'invoice_id' => 'inv_mv_100',
+                'order' => array('external_id' => 'cscart_100_0'),
+            ));
+        });
+
+        $confBody = json_encode(cscart_invoice_event('evt_r7_mv_conf_' . $mvStatus, 'invoice.confirming', 'confirming', array(
+            'data' => array('invoice_id' => 'inv_mv_100', 'order' => array('external_id' => 'cscart_100_0')),
+        )));
+        $confRes = $processor->handle($confBody, cscart_signed_header('whsec_sandbox', $confBody, 1709000000), cscart_processor_params(), 1709000000);
+        assertSameValue(200, $confRes->statusCode(), 'MV confirming on terminal child must ack 200.');
+        assertSameValue(0, count($adapter->finished), 'MV confirming must NEVER call finishPayment.');
+        assertSameValue('O', $adapter->childOrdersByParent[100][0]['status'], 'MV open sibling child stays untouched.');
+        assertSameValue($mvStatus, $adapter->childOrdersByParent[100][1]['status'], 'MV terminal child stays in ' . $mvStatus . '.');
+        assertSameValue(1, count($adapter->noted), 'MV confirming must record manual-review note.');
+
+        $paidBody = json_encode(cscart_invoice_event('evt_r7_mv_paid_' . $mvStatus, 'invoice.paid', 'paid', array(
+            'data' => array('invoice_id' => 'inv_mv_100', 'order' => array('external_id' => 'cscart_100_0')),
+        )));
+        $paidRes = $processor->handle($paidBody, cscart_signed_header('whsec_sandbox', $paidBody, 1709000001), cscart_processor_params(), 1709000001);
+        assertSameValue(200, $paidRes->statusCode(), 'MV subsequent paid on terminal child must ack 200.');
+        assertSameValue(0, count($adapter->finished), 'MV subsequent paid must NEVER call finishPayment.');
+        assertSameValue('O', $adapter->childOrdersByParent[100][0]['status'], 'MV open sibling child still untouched after paid.');
+        assertSameValue($mvStatus, $adapter->childOrdersByParent[100][1]['status'], 'MV terminal child still ' . $mvStatus . ' after paid.');
+        assertSameValue(2, count($adapter->noted), 'MV paid must record second manual-review note.');
+        assertSameValue('paid', $store->findByExternalOrderId('cscart_100_0')['status'], 'MV snapshot updated to terminal paid.');
+    }
+}
+
+function test_cscart_webhook_blocks_awaiting_underpaid_cancel_and_expired_on_terminal_orders()
+{
+    // R7-A4-01: awaiting_payment, underpaid_waiting, cancelled, expired, and underpaid must
+    // also never call finishPayment() on terminal single or Multi-Vendor orders.
+    $cases = array(
+        array('event' => 'invoice.awaiting_payment', 'status' => 'awaiting_payment', 'progress' => true, 'terminal' => false),
+        array('event' => 'invoice.underpaid_waiting', 'status' => 'underpaid_waiting', 'progress' => true, 'terminal' => false),
+        array('event' => 'invoice.cancelled', 'status' => 'cancelled', 'progress' => false, 'terminal' => true),
+        array('event' => 'invoice.expired', 'status' => 'expired', 'progress' => false, 'terminal' => true),
+        array('event' => 'invoice.underpaid', 'status' => 'underpaid', 'progress' => false, 'terminal' => true),
+    );
+
+    foreach ($cases as $idx => $case) {
+        foreach (array(false, true) as $isMultiVendor) {
+            paymos_cscart_reset_test_state();
+            paymos_cscart_write_generated_config("array(
+                'mode' => 'sandbox',
+                'environments' => array(
+                    'sandbox' => array(
+                        'api_key' => 'pk_test_123',
+                        'api_secret' => 'sk_test_123',
+                        'project_id' => 'prj_123',
+                        'webhook_secret' => 'whsec_sandbox',
+                    ),
+                ),
+            )");
+
+            $orderId = $isMultiVendor ? 200 : 42;
+            $extId = $isMultiVendor ? 'cscart_200_0' : 'cscart_42_0';
+            $invId = $isMultiVendor ? 'inv_mv_200' : 'inv_123';
+
+            $store = new InMemoryInvoiceStore();
+            $store->save(array(
+                'cscart_order_id' => $orderId,
+                'paymos_invoice_id' => $invId,
+                'external_order_id' => $extId,
+                'environment' => 'sandbox',
+                'project_id' => 'prj_123',
+                'amount' => '100.00',
+                'currency' => 'USD',
+                'payment_url' => 'https://paymos.test/pay/' . $invId,
+                'status' => 'awaiting_client',
+                'renew_count' => 0,
+            ));
+
+            $adapter = new FakeCsCartAdapter();
+            if ($isMultiVendor) {
+                $adapter->orders[200] = cscart_order(array('order_id' => 200, 'status' => 'T', 'is_parent_order' => 'Y'));
+                $adapter->childOrdersByParent[200] = array(
+                    array('order_id' => 201, 'status' => 'O', 'parent_order_id' => 200),
+                    array('order_id' => 202, 'status' => 'I', 'parent_order_id' => 200),
+                );
+                $adapter->processorParamsByOrder[200] = cscart_processor_params();
+            } else {
+                $adapter->orders[42]['status'] = 'I';
+                $adapter->processorParamsByOrder[42] = cscart_processor_params();
+            }
+
+            $events = new CommitAwareTestEventStore();
+            $processor = new WebhookProcessor($adapter, $store, $events, static function () use ($case, $invId, $extId) {
+                return cscart_reverse_verification_client($case['status'], array(
+                    'invoice_id' => $invId,
+                    'order' => array('external_id' => $extId),
+                ));
+            });
+
+            $eventId = 'evt_r7_all_' . $idx . '_' . ($isMultiVendor ? 'mv' : 'single');
+            $body = json_encode(cscart_invoice_event($eventId, $case['event'], $case['status'], array(
+                'data' => array('invoice_id' => $invId, 'order' => array('external_id' => $extId)),
+            )));
+            $res = $processor->handle($body, cscart_signed_header('whsec_sandbox', $body, 1709000000), cscart_processor_params(), 1709000000);
+
+            assertSameValue(200, $res->statusCode(), $case['event'] . ' on terminal order must ack 200.');
+            assertTrueValue(!empty($events->events[$eventId]), $case['event'] . ' must commit dedup.');
+            assertSameValue(0, count($adapter->finished), $case['event'] . ' must NEVER call finishPayment on terminal order.');
+
+            if ($isMultiVendor) {
+                assertSameValue('O', $adapter->childOrdersByParent[200][0]['status'], $case['event'] . ' must leave MV sibling child untouched.');
+                assertSameValue('I', $adapter->childOrdersByParent[200][1]['status'], $case['event'] . ' must leave MV cancelled child in I.');
+            } else {
+                assertSameValue('I', $adapter->orders[42]['status'], $case['event'] . ' must leave single order in I.');
+            }
+
+            if ($case['progress']) {
+                assertSameValue(1, count($adapter->noted), $case['event'] . ' progress action must record manual-review note.');
+            } else {
+                assertSameValue(0, count($adapter->noted), $case['event'] . ' cancel/fail action must not spam manual-review note.');
+            }
+
+            $expectedSnapshotStatus = $case['terminal'] ? $case['status'] : 'awaiting_client';
+            assertSameValue($expectedSnapshotStatus, $store->findByExternalOrderId($extId)['status'], $case['event'] . ' snapshot status mismatch.');
+        }
+    }
+}

@@ -126,7 +126,12 @@ final class WebhookProcessor
                             RefundSchema::ensure();
                             $adapter = new RefundAdapter(new RefundIntentStore());
                         }
-                        $adapter->handleVerifiedWebhook($event, $environment);
+                        if (!$adapter->handleVerifiedWebhook($event, $environment)) {
+                            $this->debugLog($processorParams, 'Paymos ignored refund webhook for unknown CS-Cart invoice.', array(
+                                'event_type' => $event->type(),
+                                'invoice_id' => isset($data['invoice_id']) && is_scalar($data['invoice_id']) ? (string) $data['invoice_id'] : '',
+                            ));
+                        }
                     }
                 }
                 $this->commitEvent();
@@ -366,6 +371,63 @@ final class WebhookProcessor
             return false;
         }
 
+        // Terminal non-open order guard: never reopen or mutate an already
+        // Cancelled ('I'), Declined ('D'), Failed ('F'), or configured
+        // cancelled/failed CS-Cart order (including Multi-Vendor child orders)
+        // on ANY state-mutating action (payment complete, confirming,
+        // awaiting_payment, cancel, fail). Leave order status untouched, record
+        // a manual-review note for payment/progress actions, and only update
+        // the stored invoice status when the event carries a terminal status.
+        if (in_array($action, array(
+            StatusMapper::ACTION_PAYMENT_COMPLETE,
+            StatusMapper::ACTION_CONFIRMING,
+            StatusMapper::ACTION_AWAITING_PAYMENT,
+            StatusMapper::ACTION_CANCEL_ORDER,
+            StatusMapper::ACTION_FAIL_ORDER,
+        ), true)) {
+            $terminalStatus = $this->terminalNonOpenOrderStatus($config, $order);
+            if ($terminalStatus !== null) {
+                $isPaymentOrProgress = in_array($action, array(
+                    StatusMapper::ACTION_PAYMENT_COMPLETE,
+                    StatusMapper::ACTION_CONFIRMING,
+                    StatusMapper::ACTION_AWAITING_PAYMENT,
+                ), true);
+
+                if ($isPaymentOrProgress) {
+                    $note = $action === StatusMapper::ACTION_PAYMENT_COMPLETE
+                        ? 'Paymos: payment completed for invoice ' . $event->invoiceId()
+                            . ', but the CS-Cart order is already in terminal status ' . $terminalStatus
+                            . '. Order status was left unchanged; review manually or issue a refund.'
+                        : 'Paymos: payment update (' . $event->type() . ') received for invoice ' . $event->invoiceId()
+                            . ', but the CS-Cart order is already in terminal status ' . $terminalStatus
+                            . '. Order status was left unchanged; review manually if funds settle.';
+                    $this->cscart->notePayment((int) $row['cscart_order_id'], array(
+                        'reason_text' => $note,
+                        'transaction_id' => $this->transactionId($event),
+                    ));
+                }
+
+                $this->cscart->log(
+                    $action === StatusMapper::ACTION_PAYMENT_COMPLETE
+                        ? 'Paymos CS-Cart blocked settlement on terminal non-open order.'
+                        : 'Paymos CS-Cart blocked order update on terminal non-open order.',
+                    array(
+                        'reason' => 'terminal_order_status',
+                        'order_id' => (int) $row['cscart_order_id'],
+                        'order_status' => $terminalStatus,
+                        'invoice_id' => $event->invoiceId(),
+                        'event_type' => $event->type(),
+                    )
+                );
+
+                if (StatusMapper::isFinalStatus($event->status())) {
+                    $this->invoiceStore->updateStatus($event->invoiceId(), $event->status());
+                }
+
+                return false;
+            }
+        }
+
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
             // Order total is in the primary currency; never fall back to the
             // snapshot row (that would compare the snapshot against itself).
@@ -540,6 +602,51 @@ final class WebhookProcessor
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
         ), true);
+    }
+
+    /**
+     * Return the matching terminal non-open CS-Cart order status code when the
+     * order (or any Multi-Vendor child order) is already Cancelled ('I'),
+     * Declined ('D'), Failed ('F'), or in the configured cancelled/failed status.
+     *
+     * @param array<string, mixed> $order
+     * @return string|null
+     */
+    private function terminalNonOpenOrderStatus(Config $config, array $order)
+    {
+        $nonTerminal = array(
+            $config->status('paid'),
+            'C',
+            $config->status('pending'),
+            $config->status('confirming'),
+        );
+        $terminalStatuses = array();
+        foreach (array('I', 'D', 'F', $config->status('cancelled'), $config->status('failed')) as $status) {
+            if (!is_string($status) || $status === '' || in_array($status, $nonTerminal, true)) {
+                continue;
+            }
+            if (!in_array($status, $terminalStatuses, true)) {
+                $terminalStatuses[] = $status;
+            }
+        }
+
+        $currentStatus = $this->scalar($order, 'status', '');
+        if ($currentStatus !== '' && in_array($currentStatus, $terminalStatuses, true)) {
+            return $currentStatus;
+        }
+
+        if (($order['is_parent_order'] ?? 'N') === 'Y') {
+            $parentId = isset($order['order_id']) && is_scalar($order['order_id']) ? (int) $order['order_id'] : 0;
+            $children = $parentId > 0 ? $this->cscart->getChildOrders($parentId) : array();
+            foreach ($children as $child) {
+                $childStatus = is_array($child) ? $this->scalar($child, 'status', '') : '';
+                if ($childStatus !== '' && in_array($childStatus, $terminalStatuses, true)) {
+                    return $childStatus;
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
